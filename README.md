@@ -164,8 +164,8 @@ Labels: `u32` (0 = epsilon). StateId: `u32` (maxInt = no_state sentinel).
 
 ## Zig Version
 
-**Zig 0.16.0** — uses `Build.addLibrary` / `Build.createModule` API and the
-`std.Io` I/O model.
+**Zig 0.17.0**, pinned in `mise.toml` — uses `Build.addLibrary` / `Build.createModule`, `Run.addPassthruArgs`
+and the `std.Io` I/O model. OnType's build reads the pin, so bump it here together with any migration.
 
 ## Rewrite Semantics Notes
 

@@ -1,0 +1,4 @@
+# The Zig this library is written against. OnType's cmd/macos/libfst.ts reads it and builds with exactly
+# this version (via `mise exec`), so a newer system Zig cannot silently break the app build.
+[tools]
+zig = "0.17.0"
