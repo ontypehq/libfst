@@ -172,7 +172,12 @@ test "diff: determinize" {
     const golden = readCorpusFile(allocator, "determinize.golden.att") catch return;
     defer @constCast(&golden).deinit();
 
-    var result = try determinize(W, allocator, &input);
+    // `determinize.input.att` is generated via `pynini.union(...)`, which introduces
+    // an epsilon transition, while `determinize` explicitly requires epsilon-free input.
+    var no_eps = try rmEpsilon(W, allocator, &input);
+    defer no_eps.deinit();
+
+    var result = try determinize(W, allocator, &no_eps);
     defer result.deinit();
 
     try expectEquivalent(allocator, &result, &golden);
@@ -279,11 +284,20 @@ test "diff: shortest path" {
     const allocator = std.testing.allocator;
     const input = readCorpusFile(allocator, "shortest_path.input.att") catch return;
     defer @constCast(&input).deinit();
+    const golden = readCorpusFile(allocator, "shortest_path.golden.att") catch return;
+    defer @constCast(&golden).deinit();
 
-    // The checked-in Pynini fixture is n-best, but libfst currently exposes
-    // only the single best path. Keep the differential target explicit until
-    // real n-shortest paths are implemented.
-    try std.testing.expectError(error.UnsupportedNShortest, shortestPath(W, allocator, &input, 2));
+    var best_input = try shortestPath(W, allocator, &input);
+    defer best_input.deinit();
+    var opt_input = try optimize(W, allocator, &best_input);
+    defer opt_input.deinit();
+
+    var best_golden = try shortestPath(W, allocator, &golden);
+    defer best_golden.deinit();
+    var opt_golden = try optimize(W, allocator, &best_golden);
+    defer opt_golden.deinit();
+
+    try expectEquivalent(allocator, &opt_input, &opt_golden);
 }
 
 test "diff: difference" {

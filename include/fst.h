@@ -1,52 +1,66 @@
 #ifndef FST_H
 #define FST_H
 
-#include <stdint.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Thread safety:
- *   - A global mutex protects handle-table bookkeeping and short critical
- *     sections only.
- *   - Heavy algorithms run outside the mutex on internal snapshots, so
- *     independent calls can run concurrently.
- *   - In-place mutating APIs (`fst_union`, `fst_concat`, `fst_closure`,
- *     `fst_minimize`) use optimistic commit. If the target handle changed
- *     concurrently, they fail with `FST_INVALID_ARG`.
- *   - `fst_invert` and `fst_project` are in-place void APIs; on concurrent
- *     conflict they become no-ops.
- *   - fst_teardown() acquires the mutex; however, the caller MUST
- *     ensure no other API calls are in flight (i.e. call at quiescent time).
- *   - MutableFst semantics: single-writer. Do NOT mutate the same handle
- *     from multiple threads simultaneously.
- *   - Fst (frozen) queries are fully reentrant and thread-safe.
+/* libfst v2 C ABI
+ *
+ * Ownership & Concurrency:
+ *   - All heap objects are opaque typed pointers freed with their matching
+ *     `*_free` function (`NULL` is a safe no-op).
+ *   - Constructive functions initialize `*out = NULL` on error and return a
+ *     non-zero `FstStatus`.
+ *   - `const Fst*` (frozen graph + load-time derived `TransduceIndex`) is
+ *     immutable and safe for concurrent calls across threads (including
+ *     `fst_transduce`, `fst_compose_frozen`, and queries).
+ *   - `FstScratch*` is NOT thread-safe; allocate one per worker thread or reuse
+ *     from a pool. Passing `scratch == NULL` to `fst_transduce` uses a temporary
+ *     per-call scratch buffer and frees it before returning.
+ *   - `FstMutable*` is single-writer (external synchronization required if
+ *     shared across threads). Self-aliasing (`a == b`) in `fst_union` and
+ *     `fst_concat` is safe.
  */
 
-/* Handle types — opaque generation-tagged indices into internal tables.
- * Prevents double-free, stale-handle reuse, and type confusion. */
-typedef uint64_t FstMutableHandle;
-typedef uint64_t FstHandle;
+#define FST_ABI_VERSION 2
+#define FST_NO_STATE UINT32_MAX
+#define FST_EPSILON 0
 
-/* Error codes */
+typedef struct Fst Fst;
+typedef struct FstMutable FstMutable;
+typedef struct FstScratch FstScratch;
+
 typedef enum {
     FST_OK = 0,
-    FST_OOM = 1,
-    FST_INVALID_ARG = 2,
-    FST_INVALID_STATE = 3,
-    FST_IO_ERROR = 4,
-} FstError;
+    FST_ERR_OOM = 1,
+    FST_ERR_INVALID_ARG = 2,
+    FST_ERR_INVALID_STATE = 3,
+    FST_ERR_IO = 4,
+    FST_ERR_INVALID_FORMAT = 5,
+    FST_ERR_UNSUPPORTED_VERSION = 6,
+    FST_ERR_NO_PATH = 7,
+    FST_ERR_BUFFER_TOO_SMALL = 8,
+    FST_ERR_UNBOUNDED = 9,
+    FST_ERR_NOT_LINEAR = 10,
+    FST_ERR_CYCLE = 11,
+    FST_ERR_LIMIT_EXCEEDED = 12,
+} FstStatus;
 
-/* Closure types */
 typedef enum {
     FST_CLOSURE_STAR = 0,
     FST_CLOSURE_PLUS = 1,
     FST_CLOSURE_QUES = 2,
 } FstClosureType;
 
-/* C-compatible arc struct */
+typedef enum {
+    FST_PROJECT_INPUT = 0,
+    FST_PROJECT_OUTPUT = 1,
+} FstProjectSide;
+
 typedef struct {
     uint32_t ilabel;
     uint32_t olabel;
@@ -54,86 +68,124 @@ typedef struct {
     uint32_t nextstate;
 } FstArc;
 
-/* Sentinel values */
-#define FST_NO_STATE UINT32_MAX
-#define FST_EPSILON 0
-#define FST_INVALID_HANDLE UINT64_MAX
+/* --- ABI & Diagnostics --- */
+uint32_t fst_abi_version(void);
+const char* fst_status_str(FstStatus status);
 
-/* --- MutableFst lifecycle --- */
-FstMutableHandle fst_mutable_new(void);
-FstMutableHandle fst_mutable_clone(FstMutableHandle handle);
-void fst_mutable_free(FstMutableHandle handle);
-uint32_t fst_mutable_add_state(FstMutableHandle handle);
-FstError fst_mutable_set_start(FstMutableHandle handle, uint32_t state);
-FstError fst_mutable_set_final(FstMutableHandle handle, uint32_t state, double weight);
-FstError fst_mutable_add_arc(FstMutableHandle handle, uint32_t src,
-                              uint32_t ilabel, uint32_t olabel,
-                              double weight, uint32_t nextstate);
+/* --- MutableFst lifecycle & construction --- */
+FstMutable* fst_mutable_new(void);
+FstStatus fst_mutable_clone(const FstMutable* fst, FstMutable** out);
+void fst_mutable_free(FstMutable* fst);
 
-/* --- MutableFst query --- */
-uint32_t fst_mutable_start(FstMutableHandle handle);
-uint32_t fst_mutable_num_states(FstMutableHandle handle);
-uint32_t fst_mutable_num_arcs(FstMutableHandle handle, uint32_t state);
-double fst_mutable_final_weight(FstMutableHandle handle, uint32_t state);
-uint32_t fst_mutable_get_arcs(FstMutableHandle handle, uint32_t state,
-                               FstArc* buf, uint32_t buf_len);
+FstStatus fst_mutable_add_state(FstMutable* fst, uint32_t* out_state);
+FstStatus fst_mutable_set_start(FstMutable* fst, uint32_t state);
+FstStatus fst_mutable_set_final(FstMutable* fst, uint32_t state, double weight);
+FstStatus fst_mutable_add_arc(FstMutable* fst,
+                              uint32_t src,
+                              uint32_t ilabel,
+                              uint32_t olabel,
+                              double weight,
+                              uint32_t nextstate);
 
-/* --- Freeze: MutableFst -> Fst --- */
-FstHandle fst_freeze(FstMutableHandle mutable_handle);
+/* --- MutableFst queries --- */
+uint32_t fst_mutable_start(const FstMutable* fst);
+uint32_t fst_mutable_num_states(const FstMutable* fst);
+size_t fst_mutable_total_arcs(const FstMutable* fst);
+uint32_t fst_mutable_num_arcs(const FstMutable* fst, uint32_t state);
+double fst_mutable_final_weight(const FstMutable* fst, uint32_t state);
+FstStatus fst_mutable_get_arcs(const FstMutable* fst,
+                               uint32_t state,
+                               FstArc* buf,
+                               size_t cap,
+                               size_t* out_len);
 
-/* --- Fst (immutable) lifecycle --- */
-void fst_free(FstHandle handle);
-uint32_t fst_start(FstHandle handle);
-uint32_t fst_num_states(FstHandle handle);
-uint32_t fst_num_arcs(FstHandle handle, uint32_t state);
-double fst_final_weight(FstHandle handle, uint32_t state);
-uint32_t fst_get_arcs(FstHandle handle, uint32_t state,
-                       FstArc* buf, uint32_t buf_len);
+/* --- Frozen Fst lifecycle, I/O & queries --- */
+FstStatus fst_freeze(const FstMutable* src, Fst** out);
+void fst_free(Fst* fst);
 
-/* --- I/O --- */
-FstMutableHandle fst_read_text(const char* path);
-/* Loads libfst native binary format only. */
-FstHandle fst_load(const char* path);
-/* Explicit OpenFst loader via `fstprint <path>` + AT&T import. */
-FstHandle fst_load_openfst(const char* path);
-FstError fst_save(FstHandle handle, const char* path);
+/* Loads native Binary v2 format and derives runtime TransduceIndex. */
+FstStatus fst_load(const char* path, Fst** out);
+/* Loads native Binary v2 format from raw bytes (copies into aligned buffer). */
+FstStatus fst_from_bytes(const uint8_t* bytes, size_t len, Fst** out);
+/* Atomically writes native Binary v2 format to path. */
+FstStatus fst_save(const Fst* fst, const char* path);
+/* Reads AT&T text format into a MutableFst. */
+FstStatus fst_read_text(const char* path, FstMutable** out);
 
-/* --- Operations (MutableFst -> MutableFst) --- */
-FstMutableHandle fst_compose(FstMutableHandle a, FstMutableHandle b);
-/* Uses lock-free pinned access to frozen RHS (no per-call frozen clone). */
-FstMutableHandle fst_compose_frozen(FstMutableHandle a, FstHandle b);
-/* Lazy path: shortest_path(compose(a, b), n) without materializing full lattice. */
-FstMutableHandle fst_compose_frozen_shortest_path(FstMutableHandle a, FstHandle b, uint32_t n);
-/* Acceptors only. For transducers, use fst_optimize (encode/decode path). */
-FstMutableHandle fst_determinize(FstMutableHandle handle);
-FstError fst_minimize(FstMutableHandle handle);
-FstMutableHandle fst_rm_epsilon(FstMutableHandle handle);
-/* Only n == 1 is supported; other values return FST_INVALID_HANDLE. */
-FstMutableHandle fst_shortest_path(FstMutableHandle handle, uint32_t n);
-FstError fst_union(FstMutableHandle a, FstMutableHandle b);
-FstError fst_concat(FstMutableHandle a, FstMutableHandle b);
-FstError fst_closure(FstMutableHandle handle, int type);
-void fst_invert(FstMutableHandle handle);
-FstMutableHandle fst_optimize(FstMutableHandle handle);
-FstMutableHandle fst_cdrewrite(FstMutableHandle tau,
-                                FstMutableHandle lambda,
-                                FstMutableHandle rho,
-                                FstMutableHandle sigma);
-/* Requires a,b to be acceptors; b must also be deterministic, epsilon-free and unweighted. */
-FstMutableHandle fst_difference(FstMutableHandle a, FstMutableHandle b);
-FstMutableHandle fst_replace(FstMutableHandle root,
-                              const uint32_t* labels,
-                              const FstMutableHandle* fsts,
-                              uint32_t num_pairs);
-void fst_project(FstMutableHandle handle, int side);  /* 0=input, 1=output */
+uint32_t fst_start(const Fst* fst);
+uint32_t fst_num_states(const Fst* fst);
+size_t fst_total_arcs(const Fst* fst);
+uint32_t fst_num_arcs(const Fst* fst, uint32_t state);
+double fst_final_weight(const Fst* fst, uint32_t state);
+FstStatus fst_get_arcs(const Fst* fst,
+                       uint32_t state,
+                       FstArc* buf,
+                       size_t cap,
+                       size_t* out_len);
+
+/* --- High-speed byte transduction --- */
+FstScratch* fst_scratch_new(void);
+void fst_scratch_free(FstScratch* scratch);
+
+/* Transduces `input[0..input_len]` (supports `(NULL, 0)` for empty input).
+ * Writes required byte count to `*out_len`. If `out_cap < *out_len`, leaves
+ * `out_buf` untouched and returns `FST_ERR_BUFFER_TOO_SMALL`.
+ * Output is raw UTF-8/byte sequence (no NUL terminator appended). */
+FstStatus fst_transduce(const Fst* fst,
+                        const uint8_t* input,
+                        size_t input_len,
+                        uint8_t* out_buf,
+                        size_t out_cap,
+                        size_t* out_len,
+                        FstScratch* scratch);
+
+/* --- In-place mutating operations --- */
+FstStatus fst_union(FstMutable* a, const FstMutable* b);
+FstStatus fst_concat(FstMutable* a, const FstMutable* b);
+FstStatus fst_closure(FstMutable* fst, FstClosureType type);
+FstStatus fst_invert(FstMutable* fst);
+FstStatus fst_project(FstMutable* fst, FstProjectSide side);
+FstStatus fst_erase_output(FstMutable* fst);
+FstStatus fst_minimize(FstMutable* fst);
+
+/* --- Constructive operations --- */
+FstStatus fst_compose(const FstMutable* a, const FstMutable* b, FstMutable** out);
+FstStatus fst_compose_frozen(const FstMutable* a, const Fst* b, FstMutable** out);
+/* Acceptors only. For transducers, use fst_optimize. */
+FstStatus fst_determinize(const FstMutable* fst, FstMutable** out);
+FstStatus fst_rm_epsilon(const FstMutable* fst, FstMutable** out);
+FstStatus fst_shortest_path(const FstMutable* fst, FstMutable** out);
+FstStatus fst_connect(const FstMutable* fst, FstMutable** out);
+FstStatus fst_reverse(const FstMutable* fst, FstMutable** out);
+FstStatus fst_optimize(const FstMutable* fst, FstMutable** out);
+/* Requires acceptors a,b where b is deterministic, epsilon-free and unweighted. */
+FstStatus fst_difference(const FstMutable* a, const FstMutable* b, FstMutable** out);
+FstStatus fst_cdrewrite(const FstMutable* tau,
+                        const FstMutable* lambda,
+                        const FstMutable* rho,
+                        const FstMutable* sigma,
+                        FstMutable** out);
+FstStatus fst_replace(const FstMutable* root,
+                      const uint32_t* labels,
+                      const FstMutable* const* fsts,
+                      size_t num_pairs,
+                      FstMutable** out);
 
 /* --- String utilities --- */
-FstMutableHandle fst_compile_string(const uint8_t* input, uint32_t len);
-int32_t fst_print_string(FstMutableHandle handle, uint8_t* buf, uint32_t buf_len);
-int32_t fst_print_output_string(FstMutableHandle handle, uint8_t* buf, uint32_t buf_len);
-
-/* --- Global teardown --- */
-void fst_teardown(void);
+FstStatus fst_compile_string(const uint8_t* input, size_t len, FstMutable** out);
+FstStatus fst_compile_string_pair(const uint8_t* input,
+                                  size_t input_len,
+                                  const uint8_t* output,
+                                  size_t output_len,
+                                  FstMutable** out);
+FstStatus fst_print_string(const FstMutable* fst,
+                           uint8_t* out_buf,
+                           size_t out_cap,
+                           size_t* out_len);
+FstStatus fst_print_output_string(const FstMutable* fst,
+                                  uint8_t* out_buf,
+                                  size_t out_cap,
+                                  size_t* out_len);
 
 #ifdef __cplusplus
 }

@@ -189,15 +189,12 @@ test "optimize: transducer labels survive determinize/minimize" {
     defer input.deinit();
     var composed = try compose_mod.compose(W, allocator, &input, &result);
     defer composed.deinit();
-    var best = try shortest_path_mod.shortestPath(W, allocator, &composed, 1);
+    var best = try shortest_path_mod.shortestPath(W, allocator, &composed);
     defer best.deinit();
     project_mod.project(W, &best, .output);
     const out = try string_mod.printString(W, allocator, &best);
-    try std.testing.expect(out != null);
-    if (out) |s| {
-        defer allocator.free(s);
-        try std.testing.expectEqualStrings("b", s);
-    }
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("b", out);
 }
 
 test "optimize: transducer nondeterminism is preserved" {

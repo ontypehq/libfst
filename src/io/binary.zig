@@ -4,23 +4,26 @@ const weight_mod = @import("../weight.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Write a frozen Fst to a file in binary format.
-/// The file is a direct dump of the contiguous byte buffer.
+/// Write a frozen Fst to a file in binary format atomically.
 pub fn writeBinary(comptime W: type, fst: *const fst_mod.Fst(W), io: std.Io, path: []const u8) !void {
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, fst.bytes);
+    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{
+        .permissions = .default_file,
+        .make_path = false,
+        .replace = true,
+    });
+    defer atomic.deinit(io);
+    try atomic.file.writeStreamingAll(io, fst.bytes);
+    try atomic.replace(io);
 }
 
-/// Read a frozen Fst from a binary file.
+/// Read a frozen Fst from a binary file into aligned owned memory.
 pub fn readBinary(comptime W: type, allocator: Allocator, io: std.Io, path: []const u8) !fst_mod.Fst(W) {
-    // Read into owned memory so the returned FST has an allocator-backed lifetime.
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
 
     const stat = try file.stat(io);
-    const size = stat.size;
-    if (size < @sizeOf(fst_mod.Header)) return error.InvalidFormat;
+    const size = std.math.cast(usize, stat.size) orelse return error.InvalidFormat;
+    if (size < 6) return error.InvalidFormat;
 
     const bytes = try allocator.alignedAlloc(u8, .@"8", size);
     errdefer allocator.free(bytes);
@@ -28,11 +31,7 @@ pub fn readBinary(comptime W: type, allocator: Allocator, io: std.Io, path: []co
     const read_n = try file.readPositionalAll(io, bytes, 0);
     if (read_n != size) return error.UnexpectedEof;
 
-    var result = try fst_mod.Fst(W).fromBytes(bytes);
-    // Override source to owned since we allocated
-    result.source = .owned;
-    result.allocator = allocator;
-    return result;
+    return try fst_mod.Fst(W).fromBytesOwned(allocator, bytes);
 }
 
 // ── Tests ──
@@ -58,12 +57,10 @@ test "binary: write and read roundtrip" {
     var frozen = try fst_mod.Fst(W).fromMutable(allocator, &mfst);
     defer frozen.deinit();
 
-    // Write to temp file
-    const tmp_path = "/tmp/libfst_test_binary.fst";
+    const tmp_path = "/tmp/libfst_v2_test_binary.fst";
     try writeBinary(W, &frozen, std.testing.io, tmp_path);
     defer std.Io.Dir.cwd().deleteFile(std.testing.io, tmp_path) catch {};
 
-    // Read back
     var loaded = try readBinary(W, allocator, std.testing.io, tmp_path);
     defer loaded.deinit();
 
@@ -76,9 +73,7 @@ test "binary: write and read roundtrip" {
         0.001,
     );
 
-    // Verify arc data
-    const orig_arcs = frozen.arcs(0);
-    const loaded_arcs = loaded.arcs(0);
-    try std.testing.expectEqual(orig_arcs.len, loaded_arcs.len);
-    try std.testing.expectEqual(orig_arcs[0].ilabel, loaded_arcs[0].ilabel);
+    const orig_ils = frozen.ilabelsSlice(0);
+    const loaded_ils = loaded.ilabelsSlice(0);
+    try std.testing.expectEqualSlices(u32, orig_ils, loaded_ils);
 }

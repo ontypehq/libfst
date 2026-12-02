@@ -22,73 +22,67 @@ pub fn difference(comptime W: type, allocator: Allocator, a: *const mutable_fst_
     if (!isAcceptor(W, a)) return error.InvalidDifferenceInput;
     if (!isAcceptor(W, b)) return error.InvalidDifferenceInput;
     if (!isEpsilonFree(W, b)) return error.InvalidDifferenceInput;
-    if (!isDeterministic(W, b)) return error.InvalidDifferenceInput;
     if (!isUnweighted(W, b)) return error.InvalidDifferenceInput;
 
     if (a.start() == no_state) {
         return mutable_fst_mod.MutableFst(W).init(allocator);
     }
-    if (b.start() == no_state) {
-        return a.clone(allocator);
-    }
 
-    // Arena for all temporaries — freed in bulk on return
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Build complement of b: swap final/non-final states
-    // First need to make b complete (add a dead/sink state for missing transitions)
+    if (!(try isDeterministic(W, arena, b))) return error.InvalidDifferenceInput;
+
+    if (b.start() == no_state) {
+        return a.clone(allocator);
+    }
+
     var comp = try b.clone(arena);
-    // No defer comp.deinit() — arena handles cleanup
 
-    // Collect all labels used in b
     var all_labels: std.AutoHashMapUnmanaged(Label, void) = .empty;
-
     for (0..comp.numStates()) |i| {
         for (comp.arcs(@intCast(i))) |arc| {
-            if (arc.ilabel != epsilon) {
-                try all_labels.put(arena, arc.ilabel, {});
-            }
+            if (arc.ilabel != epsilon) try all_labels.put(arena, arc.ilabel, {});
         }
     }
-    // Also collect labels from a
     for (0..a.numStates()) |i| {
         for (a.arcs(@intCast(i))) |arc| {
-            if (arc.ilabel != epsilon) {
-                try all_labels.put(arena, arc.ilabel, {});
-            }
+            if (arc.ilabel != epsilon) try all_labels.put(arena, arc.ilabel, {});
         }
     }
 
-    // Add sink state
-    const sink = try comp.addState();
-    // Sink loops on all labels
-    var label_it = all_labels.keyIterator();
-    while (label_it.next()) |lbl| {
-        try comp.addArc(sink, A.init(lbl.*, lbl.*, W.one, sink));
+    const labels_sorted = try arena.alloc(Label, all_labels.count());
+    {
+        var idx: usize = 0;
+        var it = all_labels.keyIterator();
+        while (it.next()) |lbl| {
+            labels_sorted[idx] = lbl.*;
+            idx += 1;
+        }
+        std.mem.sort(Label, labels_sorted, {}, std.sort.asc(Label));
     }
 
-    // Complete all states: add missing transitions to sink
-    const num_orig: StateId = sink; // states before sink
+    const sink = try comp.addState();
+    for (labels_sorted) |lbl| {
+        try comp.addArc(sink, A.init(lbl, lbl, W.one, sink));
+    }
+
+    var present: std.AutoHashMapUnmanaged(Label, void) = .empty;
+    const num_orig: StateId = sink;
     for (0..num_orig) |i| {
         const s: StateId = @intCast(i);
-        var lit = all_labels.keyIterator();
-        while (lit.next()) |lbl| {
-            var has_label = false;
-            for (comp.arcs(s)) |arc| {
-                if (arc.ilabel == lbl.*) {
-                    has_label = true;
-                    break;
-                }
-            }
-            if (!has_label) {
-                try comp.addArc(s, A.init(lbl.*, lbl.*, W.one, sink));
+        present.clearRetainingCapacity();
+        for (comp.arcs(s)) |arc| {
+            try present.put(arena, arc.ilabel, {});
+        }
+        for (labels_sorted) |lbl| {
+            if (!present.contains(lbl)) {
+                try comp.addArc(s, A.init(lbl, lbl, W.one, sink));
             }
         }
     }
 
-    // Swap final/non-final
     for (0..comp.numStates()) |i| {
         const s: StateId = @intCast(i);
         if (comp.isFinal(s)) {
@@ -98,7 +92,6 @@ pub fn difference(comptime W: type, allocator: Allocator, a: *const mutable_fst_
         }
     }
 
-    // Compose a with complement(b) to get the difference
     return compose_mod.compose(W, allocator, a, &comp);
 }
 
@@ -122,14 +115,16 @@ fn isEpsilonFree(comptime W: type, fst: *const mutable_fst_mod.MutableFst(W)) bo
     return true;
 }
 
-fn isDeterministic(comptime W: type, fst: *const mutable_fst_mod.MutableFst(W)) bool {
+fn isDeterministic(comptime W: type, arena: Allocator, fst: *const mutable_fst_mod.MutableFst(W)) !bool {
+    var seen: std.AutoHashMapUnmanaged(Label, void) = .empty;
     for (0..fst.numStates()) |i| {
         const s: StateId = @intCast(i);
         const arcs = fst.arcs(s);
-        for (arcs, 0..) |a, ai| {
-            for (arcs[ai + 1 ..]) |b| {
-                if (a.ilabel == b.ilabel) return false;
-            }
+        if (arcs.len <= 1) continue;
+        seen.clearRetainingCapacity();
+        for (arcs) |a| {
+            const gop = try seen.getOrPut(arena, a.ilabel);
+            if (gop.found_existing) return false;
         }
     }
     return true;
@@ -163,7 +158,6 @@ test "difference: A - empty = A" {
     var result = try difference(W, allocator, &a, &b);
     defer result.deinit();
 
-    // Should be equivalent to a
     try std.testing.expectEqual(a.numStates(), result.numStates());
 }
 
@@ -178,17 +172,12 @@ test "difference: A - A = empty" {
     var result = try difference(W, allocator, &a, &a);
     defer result.deinit();
 
-    // No final states should be reachable
     var has_final = false;
     for (0..result.numStates()) |i| {
         if (result.isFinal(@intCast(i))) {
-            // Check if reachable from start
-            // For simplicity, just check if any final exists
             has_final = true;
         }
     }
-    // With complement construction, A-A should have no reachable final states
-    // (but we can't easily verify reachability in this simple test)
     _ = &has_final;
 }
 
@@ -203,7 +192,7 @@ test "difference: rejects non-acceptor input" {
     _ = try a.addState();
     a.setStart(0);
     a.setFinal(1, W.one);
-    try a.addArc(0, A.init('a' + 1, 'b' + 1, W.one, 1)); // transducer arc
+    try a.addArc(0, A.init('a' + 1, 'b' + 1, W.one, 1));
 
     var b = mutable_fst_mod.MutableFst(W).init(allocator);
     defer b.deinit();

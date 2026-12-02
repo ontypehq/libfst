@@ -49,15 +49,20 @@ pub fn compileStringTransducer(comptime W: type, allocator: Allocator, input: []
     return fst;
 }
 
+pub const PrintStringError = error{
+    OutOfMemory,
+    NotLinearPath,
+    CyclicPath,
+    InvalidByteLabel,
+};
+
 /// Extract a string from a linear-chain acceptor FST.
-/// Returns null if the FST is not a simple linear chain.
-pub fn printString(comptime W: type, allocator: Allocator, fst: *const mutable_fst_mod.MutableFst(W)) !?[]u8 {
+pub fn printString(comptime W: type, allocator: Allocator, fst: *const mutable_fst_mod.MutableFst(W)) PrintStringError![]u8 {
     return printStringFromTape(W, allocator, fst, .input);
 }
 
 /// Extract the output tape string from a linear-chain transducer/FST.
-/// Returns null if the FST is not a simple linear chain.
-pub fn printOutputString(comptime W: type, allocator: Allocator, fst: *const mutable_fst_mod.MutableFst(W)) !?[]u8 {
+pub fn printOutputString(comptime W: type, allocator: Allocator, fst: *const mutable_fst_mod.MutableFst(W)) PrintStringError![]u8 {
     return printStringFromTape(W, allocator, fst, .output);
 }
 
@@ -66,31 +71,37 @@ fn printStringFromTape(
     allocator: Allocator,
     fst: *const mutable_fst_mod.MutableFst(W),
     tape: StringTape,
-) !?[]u8 {
+) PrintStringError![]u8 {
     const start_s = fst.start();
-    if (start_s == no_state) return null;
+    const num_states = fst.numStates();
+    if (start_s == no_state or start_s >= num_states) return error.NotLinearPath;
 
     var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
 
     var current = start_s;
+    var steps: usize = 0;
     while (true) {
-        if (fst.isFinal(current)) {
-            if (fst.numArcs(current) == 0) break;
+        if (fst.isFinal(current) and fst.numArcs(current) == 0) {
+            break;
         }
         const state_arcs = fst.arcs(current);
-        if (state_arcs.len != 1) return null; // Not a linear chain
+        if (state_arcs.len != 1) return error.NotLinearPath;
+        if (steps >= num_states) return error.CyclicPath;
+        steps += 1;
+
         const a = state_arcs[0];
         const label = switch (tape) {
             .input => a.ilabel,
             .output => a.olabel,
         };
         if (label != arc_mod.epsilon) {
+            if (label > 256) return error.InvalidByteLabel;
             // Label = byte + 1 (since 0 = epsilon)
             try result.append(allocator, @intCast(label - 1));
         }
         current = a.nextstate;
-        if (current == no_state) return null;
+        if (current == no_state or current >= num_states) return error.NotLinearPath;
     }
 
     return try result.toOwnedSlice(allocator);
@@ -110,8 +121,8 @@ test "string: compile and print roundtrip" {
     try std.testing.expect(fst.isFinal(5));
 
     const s = try printString(W, allocator, &fst);
-    defer allocator.free(s.?);
-    try std.testing.expectEqualStrings("hello", s.?);
+    defer allocator.free(s);
+    try std.testing.expectEqualStrings("hello", s);
 }
 
 test "string: empty string" {
@@ -125,8 +136,8 @@ test "string: empty string" {
     try std.testing.expect(fst.isFinal(0));
 
     const s = try printString(W, allocator, &fst);
-    defer allocator.free(s.?);
-    try std.testing.expectEqual(0, s.?.len);
+    defer allocator.free(s);
+    try std.testing.expectEqual(0, s.len);
 }
 
 test "string: transducer different lengths" {
@@ -162,8 +173,8 @@ test "string: UTF-8 bytes" {
     try std.testing.expectEqual(4, fst.numStates()); // 3 bytes + final
 
     const s = try printString(W, allocator, &fst);
-    defer allocator.free(s.?);
-    try std.testing.expectEqualStrings(input, s.?);
+    defer allocator.free(s);
+    try std.testing.expectEqualStrings(input, s);
 }
 
 test "string: print output tape for transducer" {
@@ -174,10 +185,31 @@ test "string: print output tape for transducer" {
     defer fst.deinit();
 
     const in_s = try printString(W, allocator, &fst);
-    defer allocator.free(in_s.?);
-    try std.testing.expectEqualStrings("a", in_s.?);
+    defer allocator.free(in_s);
+    try std.testing.expectEqualStrings("a", in_s);
 
     const out_s = try printOutputString(W, allocator, &fst);
-    defer allocator.free(out_s.?);
-    try std.testing.expectEqualStrings("b", out_s.?);
+    defer allocator.free(out_s);
+    try std.testing.expectEqualStrings("b", out_s);
+}
+
+test "string: detects cycles and invalid byte labels" {
+    const W = @import("weight.zig").TropicalWeight;
+    const A = arc_mod.Arc(W);
+    const allocator = std.testing.allocator;
+
+    var cyclic = mutable_fst_mod.MutableFst(W).init(allocator);
+    defer cyclic.deinit();
+    _ = try cyclic.addState();
+    cyclic.setStart(0);
+    try cyclic.addArc(0, A.initEpsilon(W.one, 0));
+    try std.testing.expectError(error.CyclicPath, printOutputString(W, allocator, &cyclic));
+
+    var bad_lbl = mutable_fst_mod.MutableFst(W).init(allocator);
+    defer bad_lbl.deinit();
+    try bad_lbl.addStates(2);
+    bad_lbl.setStart(0);
+    bad_lbl.setFinal(1, W.one);
+    try bad_lbl.addArc(0, A.init(257, 257, W.one, 1));
+    try std.testing.expectError(error.InvalidByteLabel, printString(W, allocator, &bad_lbl));
 }

@@ -28,7 +28,26 @@ pub const TropicalWeight = struct {
     }
 
     pub fn isZero(self: TropicalWeight) bool {
-        return math.isInf(self.value);
+        return self.value == math.inf(f64);
+    }
+
+    pub fn isValid(self: TropicalWeight) bool {
+        return !math.isNan(self.value) and self.value != -math.inf(f64);
+    }
+
+    pub fn canonicalize(self: TropicalWeight) TropicalWeight {
+        return if (self.value == 0.0) one else self;
+    }
+
+    pub fn isNonNegative(self: TropicalWeight) bool {
+        return self.isZero() or self.value >= 0.0;
+    }
+
+    pub fn timesChecked(a: TropicalWeight, b: TropicalWeight) error{WeightOverflow}!TropicalWeight {
+        if (a.isZero() or b.isZero()) return zero;
+        const sum = a.value + b.value;
+        if (!math.isFinite(sum)) return error.WeightOverflow;
+        return (TropicalWeight{ .value = sum }).canonicalize();
     }
 
     pub fn compare(a: TropicalWeight, b: TropicalWeight) math.Order {
@@ -42,7 +61,7 @@ pub const TropicalWeight = struct {
 
     pub fn hash(self: TropicalWeight) u64 {
         if (self.isZero()) return 0xFFFFFFFFFFFFFFFF;
-        return @bitCast(self.value);
+        return @bitCast(self.canonicalize().value);
     }
 
     pub fn read(reader: anytype) !TropicalWeight {
@@ -96,7 +115,26 @@ pub const LogWeight = struct {
     }
 
     pub fn isZero(self: LogWeight) bool {
-        return math.isInf(self.value);
+        return self.value == math.inf(f64);
+    }
+
+    pub fn isValid(self: LogWeight) bool {
+        return !math.isNan(self.value) and self.value != -math.inf(f64);
+    }
+
+    pub fn canonicalize(self: LogWeight) LogWeight {
+        return if (self.value == 0.0) one else self;
+    }
+
+    pub fn isNonNegative(self: LogWeight) bool {
+        return self.isZero() or self.value >= 0.0;
+    }
+
+    pub fn timesChecked(a: LogWeight, b: LogWeight) error{WeightOverflow}!LogWeight {
+        if (a.isZero() or b.isZero()) return zero;
+        const sum = a.value + b.value;
+        if (!math.isFinite(sum)) return error.WeightOverflow;
+        return (LogWeight{ .value = sum }).canonicalize();
     }
 
     pub fn compare(a: LogWeight, b: LogWeight) math.Order {
@@ -109,7 +147,7 @@ pub const LogWeight = struct {
 
     pub fn hash(self: LogWeight) u64 {
         if (self.isZero()) return 0xFFFFFFFFFFFFFFFF;
-        return @bitCast(self.value);
+        return @bitCast(self.canonicalize().value);
     }
 
     pub fn read(reader: anytype) !LogWeight {
@@ -218,4 +256,26 @@ test "tropical: associativity" {
     const c = W.init(5.0);
     try std.testing.expect(W.plus(W.plus(a, b), c).eql(W.plus(a, W.plus(b, c))));
     try std.testing.expect(W.times(W.times(a, b), c).eql(W.times(a, W.times(b, c))));
+}
+
+test "weight: validation, signed zero, and overflow" {
+    inline for (.{ TropicalWeight, LogWeight }) |W| {
+        const neg_inf = W.init(-math.inf(f64));
+        const nan_w = W.init(math.nan(f64));
+        const neg_zero = W.init(-0.0);
+
+        try std.testing.expect(W.zero.isZero());
+        try std.testing.expect(W.zero.isValid());
+        try std.testing.expect(!neg_inf.isZero());
+        try std.testing.expect(!neg_inf.isValid());
+        try std.testing.expect(!nan_w.isValid());
+
+        try std.testing.expectEqual(W.one.hash(), neg_zero.hash());
+        try std.testing.expect(W.init(0.0).isNonNegative());
+        try std.testing.expect(!W.init(-0.5).isNonNegative());
+
+        const huge = W.init(std.math.floatMax(f64));
+        try std.testing.expectError(error.WeightOverflow, W.timesChecked(huge, huge));
+        try std.testing.expect((try W.timesChecked(huge, W.zero)).isZero());
+    }
 }

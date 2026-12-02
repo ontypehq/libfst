@@ -9,7 +9,7 @@ pub fn build(b: *std.Build) void {
     ) orelse "15.0";
 
     var default_target: std.Target.Query = .{};
-    if (builtin.os.tag == .macos) {
+    if (builtin.target.os.tag == .macos) {
         const min_semver = min_semver: {
             const parsed = std.Target.Query.parseVersion(macos_min_version) catch {
                 @panic("invalid -Dmacos-min-version (expected semantic version like 15.0)");
@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
     });
     const optimize = b.standardOptimizeOption(.{});
 
-    const linkage = b.option(std.builtin.LinkMode, "linkage", "static or dynamic") orelse .static;
+    const linkage = b.option(std.lang.LinkMode, "linkage", "static or dynamic") orelse .static;
 
     const root_module = b.createModule(.{
         .root_source_file = b.path("src/lib.zig"),
@@ -54,8 +54,16 @@ pub fn build(b: *std.Build) void {
     });
 
     const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
+
+    const c_api_tests = b.addTest(.{
+        .root_module = c_api_module,
+    });
+
+    const run_c_api_tests = b.addRunArtifact(c_api_tests);
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_unit_tests.step);
+    test_step.dependOn(&run_c_api_tests.step);
 
     const diff_module = b.createModule(.{
         .root_source_file = b.path("tests/diff/diff-test.zig"),

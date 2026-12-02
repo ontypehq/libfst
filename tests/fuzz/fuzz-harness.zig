@@ -149,8 +149,6 @@ test "fuzz: string compile/print roundtrip" {
         defer fst.deinit();
 
         const printed = string_mod.printString(W, allocator, &fst) catch continue;
-        if (printed) |p| {
-            allocator.free(p);
-        }
+        allocator.free(printed);
     }
 }

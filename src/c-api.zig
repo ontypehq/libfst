@@ -3,11 +3,12 @@ const weight_mod = @import("weight.zig");
 const arc_mod = @import("arc.zig");
 const mutable_fst_mod = @import("mutable-fst.zig");
 const fst_mod = @import("fst.zig");
+const index_mod = @import("transduce-index.zig");
+const transduce_mod = @import("transduce.zig");
 const string_mod = @import("string.zig");
 const io_text = @import("io/text.zig");
 const io_binary = @import("io/binary.zig");
 const compose_mod = @import("ops/compose.zig");
-const compose_shortest_path_mod = @import("ops/compose-shortest-path.zig");
 const determinize_mod = @import("ops/determinize.zig");
 const minimize_mod = @import("ops/minimize.zig");
 const rm_epsilon_mod = @import("ops/rm-epsilon.zig");
@@ -21,1417 +22,986 @@ const rewrite_mod = @import("ops/rewrite.zig");
 const difference_mod = @import("ops/difference.zig");
 const replace_mod = @import("ops/replace.zig");
 const project_mod = @import("ops/project.zig");
+const connect_mod = @import("ops/connect.zig");
+const reverse_mod = @import("ops/reverse.zig");
 
 const W = weight_mod.TropicalWeight;
 const A = arc_mod.Arc(W);
-const StateId = arc_mod.StateId;
 const Label = arc_mod.Label;
+const StateId = arc_mod.StateId;
+const epsilon = arc_mod.epsilon;
 const no_state = arc_mod.no_state;
+const MutableFst = mutable_fst_mod.MutableFst(W);
+const FrozenFst = fst_mod.Fst(W);
+const TransduceIndex = index_mod.TransduceIndex(W);
+const TransduceScratch = transduce_mod.TransduceScratch(W);
 
 const alloc = std.heap.c_allocator;
 
-fn defaultIo() std.Io {
-    // C ABI entry points do not receive Zig's `std.process.Init`; keep the
-    // 0.16 fallback I/O choice centralized instead of leaking it across calls.
-    return std.Io.Threaded.global_single_threaded.io();
-}
+pub const FST_ABI_VERSION: u32 = 2;
+pub const FST_NO_STATE: u32 = no_state;
+pub const FST_EPSILON: u32 = epsilon;
 
-fn traceNowNs() i128 {
-    return @intCast(std.Io.Clock.now(.awake, defaultIo()).toNanoseconds());
-}
+pub const Fst = opaque {};
+pub const FstMutable = opaque {};
+pub const FstScratch = opaque {};
 
-const ApiMutex = struct {
-    inner: std.Io.Mutex = .init,
+const MAGIC_FST: u64 = 0x4C465354_46535432; // "LFSTFST2"
+const MAGIC_MUT: u64 = 0x4C465354_4D555432; // "LFSTMUT2"
+const MAGIC_SCR: u64 = 0x4C465354_53435232; // "LFSTSCR2"
+const MAGIC_FREED: u64 = 0xDEAD_BEEF_DEAD_BEEF;
 
-    fn lock(self: *ApiMutex) void {
-        self.inner.lockUncancelable(defaultIo());
-    }
-
-    fn unlock(self: *ApiMutex) void {
-        self.inner.unlock(defaultIo());
-    }
+const FstImpl = struct {
+    magic: u64,
+    graph: FrozenFst,
+    index: TransduceIndex,
 };
 
-var compose_trace_checked: bool = false;
-var compose_trace_enabled: bool = false;
-
-fn isComposeTraceEnabled() bool {
-    if (!compose_trace_checked) {
-        compose_trace_checked = true;
-        compose_trace_enabled = std.c.getenv("LIBFST_TRACE_COMPOSE") != null;
-    }
-    return compose_trace_enabled;
-}
-
-fn mutableTotalArcs(fst: *const MutableFst) usize {
-    var total: usize = 0;
-    for (0..fst.numStates()) |i| {
-        total += fst.numArcs(@intCast(i));
-    }
-    return total;
-}
-
-fn traceComposeFrozen(
-    tag: []const u8,
-    a_handle: Handle,
-    b_handle: Handle,
-    in_states: usize,
-    in_arcs: usize,
-    out_states: usize,
-    out_arcs: usize,
-    elapsed_ns: i128,
-) void {
-    if (!isComposeTraceEnabled()) return;
-
-    var err_buf: [512]u8 = undefined;
-    var err_writer = std.Io.File.stderr().writer(defaultIo(), &err_buf);
-    const err = &err_writer.interface;
-    err.print(
-        "[libfst] {s} op=fst_compose_frozen a={d} b={d} in_states={d} in_arcs={d} out_states={d} out_arcs={d} elapsed_us={d}\n",
-        .{
-            tag,
-            a_handle,
-            b_handle,
-            in_states,
-            in_arcs,
-            out_states,
-            out_arcs,
-            @divTrunc(elapsed_ns, std.time.ns_per_us),
-        },
-    ) catch {};
-    err.flush() catch {};
-}
-
-// ── Handle table ──
-// Prevents double-free, stale-handle reuse, and type confusion at the C boundary.
-// C consumers receive opaque u64 handles, never raw pointers.
-
-const Handle = u64;
-const SlotIndex = u32;
-const invalid_handle: Handle = std.math.maxInt(Handle);
-const invalid_slot: SlotIndex = std.math.maxInt(SlotIndex);
-
-const DecodedHandle = struct {
-    index: SlotIndex,
-    generation: u32,
+const FstMutableImpl = struct {
+    magic: u64,
+    fst: MutableFst,
 };
 
-fn encodeHandle(index: SlotIndex, generation: u32) Handle {
-    return (@as(Handle, generation) << 32) | @as(Handle, index);
-}
+const FstScratchImpl = struct {
+    magic: u64,
+    scratch: TransduceScratch,
+};
 
-fn decodeHandle(handle: Handle) ?DecodedHandle {
-    if (handle == invalid_handle) return null;
-    const generation: u32 = @intCast(handle >> 32);
-    if (generation == 0) return null;
-    const index: SlotIndex = @intCast(handle & std.math.maxInt(u32));
-    if (index == invalid_slot) return null;
-    return .{ .index = index, .generation = generation };
-}
-
-fn HandleTable(comptime T: type) type {
-    return struct {
-        slots: std.ArrayList(?*T) = .empty,
-        free_list: std.ArrayList(SlotIndex) = .empty,
-        generations: std.ArrayList(u32) = .empty,
-        versions: std.ArrayList(u64) = .empty,
-        pin_counts: std.ArrayList(u32) = .empty,
-        pending_free: std.ArrayList(bool) = .empty,
-
-        const Self = @This();
-
-        /// Insert a new object. Caller MUST hold `api_mutex`.
-        fn insert(self: *Self, ptr: *T) Handle {
-            if (self.free_list.items.len > 0) {
-                const idx = self.free_list.pop().?;
-                self.generations.items[idx] +%= 1;
-                if (self.generations.items[idx] == 0) self.generations.items[idx] = 1;
-                self.slots.items[idx] = ptr;
-                self.versions.items[idx] = 0;
-                self.pin_counts.items[idx] = 0;
-                self.pending_free.items[idx] = false;
-                return encodeHandle(idx, self.generations.items[idx]);
-            }
-            self.slots.append(alloc, ptr) catch return invalid_handle;
-            self.generations.append(alloc, 1) catch {
-                _ = self.slots.pop();
-                return invalid_handle;
-            };
-            self.versions.append(alloc, 0) catch {
-                _ = self.generations.pop();
-                _ = self.slots.pop();
-                return invalid_handle;
-            };
-            self.pin_counts.append(alloc, 0) catch {
-                _ = self.versions.pop();
-                _ = self.generations.pop();
-                _ = self.slots.pop();
-                return invalid_handle;
-            };
-            self.pending_free.append(alloc, false) catch {
-                _ = self.pin_counts.pop();
-                _ = self.versions.pop();
-                _ = self.generations.pop();
-                _ = self.slots.pop();
-                return invalid_handle;
-            };
-            const idx: SlotIndex = @intCast(self.slots.items.len - 1);
-            return encodeHandle(idx, 1);
-        }
-
-        /// Caller MUST hold `api_mutex`.
-        fn get(self: *Self, handle: Handle) ?*T {
-            const decoded = self.validate(handle) orelse return null;
-            return self.slots.items[decoded.index];
-        }
-
-        /// Caller MUST hold `api_mutex`.
-        fn getConst(self: *Self, handle: Handle) ?*const T {
-            const decoded = self.validate(handle) orelse return null;
-            return self.slots.items[decoded.index];
-        }
-
-        /// Caller MUST hold `api_mutex`.
-        fn generation(self: *Self, handle: Handle) ?u64 {
-            const decoded = self.validate(handle) orelse return null;
-            return self.versions.items[decoded.index];
-        }
-
-        /// Caller MUST hold `api_mutex`.
-        fn bumpGeneration(self: *Self, handle: Handle) bool {
-            const decoded = self.validate(handle) orelse return false;
-            self.versions.items[decoded.index] +%= 1;
-            return true;
-        }
-
-        /// Pin a handle for lock-free read access.
-        /// While pinned, remove() defers destruction until unpin().
-        /// Caller MUST hold `api_mutex`.
-        fn pinConst(self: *Self, handle: Handle) ?*const T {
-            const decoded = self.validate(handle) orelse return null;
-            const ptr = self.slots.items[decoded.index] orelse return null;
-            self.pin_counts.items[decoded.index] +%= 1;
-            if (self.pin_counts.items[decoded.index] == 0) self.pin_counts.items[decoded.index] = 1;
-            return ptr;
-        }
-
-        /// Release a previously pinned handle.
-        /// Caller MUST hold `api_mutex`.
-        fn unpin(self: *Self, handle: Handle, deinit_fn: *const fn (*T) void) bool {
-            const decoded = decodeHandle(handle) orelse return false;
-            if (decoded.index >= self.slots.items.len) return false;
-            if (self.pin_counts.items[decoded.index] == 0) return false;
-            self.pin_counts.items[decoded.index] -= 1;
-            if (self.pin_counts.items[decoded.index] != 0) return true;
-            if (!self.pending_free.items[decoded.index]) return true;
-
-            const ptr = self.slots.items[decoded.index] orelse {
-                self.pending_free.items[decoded.index] = false;
-                return false;
-            };
-            deinit_fn(ptr);
-            alloc.destroy(ptr);
-            self.slots.items[decoded.index] = null;
-            self.pending_free.items[decoded.index] = false;
-            self.free_list.append(alloc, decoded.index) catch {};
-            return true;
-        }
-
-        /// Remove and destroy the object. Caller MUST hold `api_mutex`.
-        fn remove(self: *Self, handle: Handle, deinit_fn: *const fn (*T) void) bool {
-            const decoded = self.validate(handle) orelse return false;
-            const ptr = self.slots.items[decoded.index] orelse return false;
-            if (self.pin_counts.items[decoded.index] > 0) {
-                self.pending_free.items[decoded.index] = true;
-                self.invalidateSlot(decoded.index);
-                return true;
-            }
-            deinit_fn(ptr);
-            alloc.destroy(ptr);
-            self.slots.items[decoded.index] = null;
-            self.invalidateSlot(decoded.index);
-            self.free_list.append(alloc, decoded.index) catch {};
-            return true;
-        }
-
-        fn validate(self: *Self, handle: Handle) ?DecodedHandle {
-            const decoded = decodeHandle(handle) orelse return null;
-            if (decoded.index >= self.slots.items.len) return null;
-            if (self.pending_free.items[decoded.index]) return null;
-            if (self.generations.items[decoded.index] != decoded.generation) return null;
-            return decoded;
-        }
-
-        fn invalidateSlot(self: *Self, index: SlotIndex) void {
-            self.generations.items[index] +%= 1;
-            if (self.generations.items[index] == 0) self.generations.items[index] = 1;
-            self.versions.items[index] +%= 1;
-        }
-    };
-}
-
-const MutableFst = mutable_fst_mod.MutableFst(W);
-const Fst = fst_mod.Fst(W);
-
-var mutable_table: HandleTable(MutableFst) = .{};
-var fst_table: HandleTable(Fst) = .{};
-
-/// Global mutex protects handle tables and short critical sections.
-/// Heavy algorithms run outside this lock using mutable snapshots and
-/// optionally pinned immutable handles.
-var api_mutex: ApiMutex = .{};
-
-fn mutableDeinit(ptr: *MutableFst) void {
-    ptr.deinit();
-}
-
-fn fstDeinit(ptr: *Fst) void {
-    ptr.deinit();
-}
-
-/// Release all global handle tables. Call once at program shutdown.
-/// After this, all handles are invalidated.
-/// Thread safety: caller must ensure no other C API calls are in flight.
-export fn fst_teardown() callconv(.c) void {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    // Free all remaining mutable FSTs
-    for (mutable_table.slots.items) |slot| {
-        if (slot) |ptr| {
-            var tmp = ptr.*;
-            tmp.deinit();
-            alloc.destroy(ptr);
-        }
-    }
-    mutable_table.slots.deinit(alloc);
-    mutable_table.free_list.deinit(alloc);
-    mutable_table.generations.deinit(alloc);
-    mutable_table.versions.deinit(alloc);
-    mutable_table.pin_counts.deinit(alloc);
-    mutable_table.pending_free.deinit(alloc);
-    mutable_table = .{};
-
-    // Free all remaining frozen FSTs
-    for (fst_table.slots.items) |slot| {
-        if (slot) |ptr| {
-            var tmp = ptr.*;
-            tmp.deinit();
-            alloc.destroy(ptr);
-        }
-    }
-    fst_table.slots.deinit(alloc);
-    fst_table.free_list.deinit(alloc);
-    fst_table.generations.deinit(alloc);
-    fst_table.versions.deinit(alloc);
-    fst_table.pin_counts.deinit(alloc);
-    fst_table.pending_free.deinit(alloc);
-    fst_table = .{};
-}
-
-// Helpers to create and register objects
-
-fn newMutableHandle(fst: MutableFst) Handle {
-    const ptr = alloc.create(MutableFst) catch return invalid_handle;
-    ptr.* = fst;
-    const h = mutable_table.insert(ptr);
-    if (h == invalid_handle) {
-        var tmp = ptr.*;
-        tmp.deinit();
-        alloc.destroy(ptr);
-    }
-    return h;
-}
-
-fn newFstHandle(fst: Fst) Handle {
-    const ptr = alloc.create(Fst) catch return invalid_handle;
-    ptr.* = fst;
-    const h = fst_table.insert(ptr);
-    if (h == invalid_handle) {
-        var tmp = ptr.*;
-        tmp.deinit();
-        alloc.destroy(ptr);
-    }
-    return h;
-}
-
-fn cloneFstOwned(src: *const Fst) !Fst {
-    const bytes = try alloc.alignedAlloc(u8, .@"8", src.bytes.len);
-    errdefer alloc.free(bytes);
-    @memcpy(bytes, src.bytes);
-    var cloned = try Fst.fromBytes(bytes);
-    cloned.source = .owned;
-    cloned.allocator = alloc;
-    return cloned;
-}
-
-fn cloneMutableOwned(src: *const MutableFst) !MutableFst {
-    return src.clone(alloc);
-}
-
-fn resolveExecutableFromPath(name: []const u8) ![]u8 {
-    if (std.mem.findScalar(u8, name, '/') != null) {
-        return try alloc.dupe(u8, name);
-    }
-
-    const path_z = std.c.getenv("PATH") orelse return try alloc.dupe(u8, name);
-    var dirs = std.mem.splitScalar(u8, std.mem.span(path_z), ':');
-    while (dirs.next()) |dir| {
-        if (dir.len == 0) continue;
-        const candidate = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, name });
-        std.Io.Dir.cwd().access(defaultIo(), candidate, .{ .execute = true }) catch {
-            alloc.free(candidate);
-            continue;
-        };
-        return candidate;
-    }
-
-    return try alloc.dupe(u8, name);
-}
-
-fn loadOpenFstViaFstPrint(path: []const u8) !Fst {
-    const fstprint = try resolveExecutableFromPath("fstprint");
-    defer alloc.free(fstprint);
-
-    const argv = [_][]const u8{ fstprint, path };
-    const result = try std.process.run(alloc, defaultIo(), .{
-        .argv = &argv,
-        .stdout_limit = .limited(512 * 1024 * 1024),
-        .stderr_limit = .limited(512 * 1024 * 1024),
-    });
-    defer alloc.free(result.stdout);
-    defer alloc.free(result.stderr);
-
-    switch (result.term) {
-        .exited => |code| {
-            if (code != 0) return error.ExternalToolFailed;
-        },
-        else => return error.ExternalToolFailed,
-    }
-
-    var mutable = try io_text.readText(W, alloc, result.stdout);
-    defer mutable.deinit();
-    return try Fst.fromMutable(alloc, &mutable);
-}
-
-// ── Error codes ──
-
-pub const FstError = enum(c_int) {
+pub const FstStatus = enum(c_int) {
     ok = 0,
-    oom = 1,
-    invalid_arg = 2,
-    invalid_state = 3,
-    io_error = 4,
+    err_oom = 1,
+    err_invalid_arg = 2,
+    err_invalid_state = 3,
+    err_io = 4,
+    err_invalid_format = 5,
+    err_unsupported_version = 6,
+    err_no_path = 7,
+    err_buffer_too_small = 8,
+    err_unbounded = 9,
+    err_not_linear = 10,
+    err_cycle = 11,
+    err_limit_exceeded = 12,
+    _,
 };
 
-// ── C-compatible arc ──
+pub const FstClosureType = enum(c_int) {
+    star = 0,
+    plus = 1,
+    ques = 2,
+    _,
+};
 
-pub const CFstArc = extern struct {
+pub const FstProjectSide = enum(c_int) {
+    input = 0,
+    output = 1,
+    _,
+};
+
+pub const FstArc = extern struct {
     ilabel: u32,
     olabel: u32,
     weight: f64,
     nextstate: u32,
 };
 
-// ── MutableFst lifecycle ──
-
-export fn fst_mutable_new() callconv(.c) Handle {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    return newMutableHandle(MutableFst.init(alloc));
+fn unwrapFst(ptr: ?*Fst) ?*FstImpl {
+    const raw = ptr orelse return null;
+    const impl: *FstImpl = @ptrCast(@alignCast(raw));
+    if (std.debug.runtime_safety) std.debug.assert(impl.magic == MAGIC_FST);
+    if (impl.magic != MAGIC_FST) return null;
+    return impl;
 }
 
-export fn fst_mutable_clone(handle: Handle) callconv(.c) Handle {
-    api_mutex.lock();
-    const h = mutable_table.getConst(handle) orelse {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    var cloned = cloneMutableOwned(h) catch {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    api_mutex.unlock();
+fn unwrapConstFst(ptr: ?*const Fst) ?*const FstImpl {
+    const raw = ptr orelse return null;
+    const impl: *const FstImpl = @ptrCast(@alignCast(raw));
+    if (std.debug.runtime_safety) std.debug.assert(impl.magic == MAGIC_FST);
+    if (impl.magic != MAGIC_FST) return null;
+    return impl;
+}
 
-    api_mutex.lock();
-    const rh = newMutableHandle(cloned);
-    api_mutex.unlock();
-    if (rh == invalid_handle) {
-        cloned.deinit();
+fn unwrapMut(ptr: ?*FstMutable) ?*FstMutableImpl {
+    const raw = ptr orelse return null;
+    const impl: *FstMutableImpl = @ptrCast(@alignCast(raw));
+    if (std.debug.runtime_safety) std.debug.assert(impl.magic == MAGIC_MUT);
+    if (impl.magic != MAGIC_MUT) return null;
+    return impl;
+}
+
+fn unwrapConstMut(ptr: ?*const FstMutable) ?*const FstMutableImpl {
+    const raw = ptr orelse return null;
+    const impl: *const FstMutableImpl = @ptrCast(@alignCast(raw));
+    if (std.debug.runtime_safety) std.debug.assert(impl.magic == MAGIC_MUT);
+    if (impl.magic != MAGIC_MUT) return null;
+    return impl;
+}
+
+fn unwrapScratch(ptr: ?*FstScratch) ?*FstScratchImpl {
+    const raw = ptr orelse return null;
+    const impl: *FstScratchImpl = @ptrCast(@alignCast(raw));
+    if (std.debug.runtime_safety) std.debug.assert(impl.magic == MAGIC_SCR);
+    if (impl.magic != MAGIC_SCR) return null;
+    return impl;
+}
+
+fn mapCommonError(err: anyerror) ?FstStatus {
+    return switch (err) {
+        error.OutOfMemory => .err_oom,
+        error.UnsupportedVersion => .err_unsupported_version,
+        error.InvalidMagic, error.WeightTypeMismatch, error.InvalidFormat, error.UnexpectedEof => .err_invalid_format,
+        error.NoPath, error.NoAcceptingPath => .err_no_path,
+        error.BufferTooSmall => .err_buffer_too_small,
+        error.Unbounded, error.DivergentEpsilonClosure => .err_unbounded,
+        error.NotLinearPath => .err_not_linear,
+        error.CyclicPath, error.CyclicDependency => .err_cycle,
+        error.DeterminizeLimitExceeded, error.LabelOverflow => .err_limit_exceeded,
+        error.InvalidWeight,
+        error.WeightOverflow,
+        error.InvalidByteLabel,
+        error.UnsupportedTransducerDeterminize,
+        error.EpsilonNotAllowed,
+        error.InvalidDifferenceInput,
+        error.UnsupportedWeightedRewrite,
+        error.InvalidRange,
+        => .err_invalid_arg,
+        else => null,
+    };
+}
+
+fn mapOpError(err: anyerror) FstStatus {
+    return mapCommonError(err) orelse .err_invalid_arg;
+}
+
+fn mapIoError(err: anyerror) FstStatus {
+    return mapCommonError(err) orelse .err_io;
+}
+
+fn boxMutable(m_in: MutableFst) error{OutOfMemory}!*FstMutable {
+    var m = m_in;
+    errdefer m.deinit();
+    const impl = try alloc.create(FstMutableImpl);
+    impl.* = .{
+        .magic = MAGIC_MUT,
+        .fst = m,
+    };
+    return @ptrCast(impl);
+}
+
+fn boxFrozen(g_in: FrozenFst) error{OutOfMemory}!*Fst {
+    var g = g_in;
+    errdefer g.deinit();
+    var idx = try TransduceIndex.build(alloc, &g);
+    errdefer idx.deinit();
+    const impl = try alloc.create(FstImpl);
+    impl.* = .{
+        .magic = MAGIC_FST,
+        .graph = g,
+        .index = idx,
+    };
+    return @ptrCast(impl);
+}
+
+fn sliceFromOptionalConst(ptr: ?[*]const u8, len: usize) ?[]const u8 {
+    if (len == 0) return &.{};
+    const p = ptr orelse return null;
+    return p[0..len];
+}
+
+fn sliceFromOptionalMut(ptr: ?[*]u8, len: usize) ?[]u8 {
+    if (len == 0) return &.{};
+    const p = ptr orelse return null;
+    return p[0..len];
+}
+
+fn copyBytesOut(str: []const u8, out_buf: ?[*]u8, out_cap: usize, out_len: *usize) FstStatus {
+    out_len.* = str.len;
+    if (out_cap < str.len) return .err_buffer_too_small;
+    if (str.len > 0) {
+        @memcpy(out_buf.?[0..str.len], str);
     }
-    return rh;
-}
-
-export fn fst_mutable_free(handle: Handle) callconv(.c) void {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    _ = mutable_table.remove(handle, &mutableDeinit);
-}
-
-export fn fst_mutable_add_state(handle: Handle) callconv(.c) u32 {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = mutable_table.get(handle) orelse return no_state;
-    return h.addState() catch return no_state;
-}
-
-export fn fst_mutable_set_start(handle: Handle, state: u32) callconv(.c) FstError {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = mutable_table.get(handle) orelse return .invalid_arg;
-    if (state >= h.numStates()) return .invalid_state;
-    h.setStart(state);
     return .ok;
 }
 
-export fn fst_mutable_set_final(handle: Handle, state: u32, weight: f64) callconv(.c) FstError {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = mutable_table.get(handle) orelse return .invalid_arg;
-    if (state >= h.numStates()) return .invalid_state;
-    h.setFinal(state, W.init(weight));
-    return .ok;
+// ── ABI & Diagnostics ──
+
+export fn fst_abi_version() u32 {
+    return FST_ABI_VERSION;
 }
 
-export fn fst_mutable_add_arc(handle: Handle, src: u32, ilabel: u32, olabel: u32, weight: f64, nextstate: u32) callconv(.c) FstError {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = mutable_table.get(handle) orelse return .invalid_arg;
-    if (src >= h.numStates()) return .invalid_state;
-    if (nextstate >= h.numStates()) return .invalid_state;
-    h.addArc(src, A.init(ilabel, olabel, W.init(weight), nextstate)) catch return .oom;
-    return .ok;
-}
-
-// ── Freeze ──
-
-export fn fst_freeze(mutable_handle: Handle) callconv(.c) Handle {
-    api_mutex.lock();
-    const mh = mutable_table.getConst(mutable_handle) orelse {
-        api_mutex.unlock();
-        return invalid_handle;
+export fn fst_status_str(status: FstStatus) [*:0]const u8 {
+    return switch (status) {
+        .ok => "FST_OK",
+        .err_oom => "FST_ERR_OOM",
+        .err_invalid_arg => "FST_ERR_INVALID_ARG",
+        .err_invalid_state => "FST_ERR_INVALID_STATE",
+        .err_io => "FST_ERR_IO",
+        .err_invalid_format => "FST_ERR_INVALID_FORMAT",
+        .err_unsupported_version => "FST_ERR_UNSUPPORTED_VERSION",
+        .err_no_path => "FST_ERR_NO_PATH",
+        .err_buffer_too_small => "FST_ERR_BUFFER_TOO_SMALL",
+        .err_unbounded => "FST_ERR_UNBOUNDED",
+        .err_not_linear => "FST_ERR_NOT_LINEAR",
+        .err_cycle => "FST_ERR_CYCLE",
+        .err_limit_exceeded => "FST_ERR_LIMIT_EXCEEDED",
+        _ => "FST_ERR_UNKNOWN",
     };
-    var snapshot = mh.clone(alloc) catch {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    api_mutex.unlock();
-    defer snapshot.deinit();
-
-    var frozen = Fst.fromMutable(alloc, &snapshot) catch return invalid_handle;
-    api_mutex.lock();
-    const h = newFstHandle(frozen);
-    api_mutex.unlock();
-    if (h == invalid_handle) frozen.deinit();
-    return h;
 }
 
-// ── Fst (immutable) lifecycle ──
+// ── MutableFst lifecycle & construction ──
 
-export fn fst_free(handle: Handle) callconv(.c) void {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    _ = fst_table.remove(handle, &fstDeinit);
+export fn fst_mutable_new() ?*FstMutable {
+    const m = MutableFst.init(alloc);
+    return boxMutable(m) catch null;
 }
 
-export fn fst_start(handle: Handle) callconv(.c) u32 {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = fst_table.getConst(handle) orelse return no_state;
-    return h.start();
+export fn fst_mutable_clone(fst: ?*const FstMutable, out: ?*?*FstMutable) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const f = unwrapConstMut(fst) orelse return .err_invalid_arg;
+
+    const cloned = f.fst.clone(alloc) catch |err| return mapOpError(err);
+    out_ptr.* = boxMutable(cloned) catch return .err_oom;
+    return .ok;
 }
 
-export fn fst_num_states(handle: Handle) callconv(.c) u32 {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = fst_table.getConst(handle) orelse return 0;
-    return h.numStates();
+export fn fst_mutable_free(fst: ?*FstMutable) void {
+    const f = unwrapFstOrMutFree(FstMutableImpl, MAGIC_MUT, fst) orelse return;
+    f.magic = MAGIC_FREED;
+    f.fst.deinit();
+    alloc.destroy(f);
 }
 
-export fn fst_num_arcs(handle: Handle, state: u32) callconv(.c) u32 {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = fst_table.getConst(handle) orelse return 0;
-    if (state >= h.numStates()) return 0;
-    return h.numArcs(state);
+fn unwrapFstOrMutFree(comptime T: type, comptime magic: u64, ptr: anytype) ?*T {
+    const raw = ptr orelse return null;
+    const impl: *T = @ptrCast(@alignCast(raw));
+    if (std.debug.runtime_safety) std.debug.assert(impl.magic == magic);
+    if (impl.magic != magic) return null;
+    return impl;
 }
 
-export fn fst_final_weight(handle: Handle, state: u32) callconv(.c) f64 {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = fst_table.getConst(handle) orelse return std.math.inf(f64);
-    if (state >= h.numStates()) return std.math.inf(f64);
-    return h.finalWeight(state).value;
+export fn fst_mutable_add_state(fst: ?*FstMutable, out_state: ?*u32) FstStatus {
+    const f = unwrapMut(fst) orelse return .err_invalid_arg;
+    const s = f.fst.addState() catch |err| return mapOpError(err);
+    if (out_state) |o| o.* = s;
+    return .ok;
 }
 
-export fn fst_get_arcs(handle: Handle, state: u32, buf: ?[*]CFstArc, buf_len: u32) callconv(.c) u32 {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = fst_table.getConst(handle) orelse return 0;
-    if (state >= h.numStates()) return 0;
-    const arcs = h.arcs(state);
-    const count = @min(@as(u32, @intCast(arcs.len)), buf_len);
-    if (buf) |b| {
-        for (0..count) |i| {
-            b[i] = .{
-                .ilabel = arcs[i].ilabel,
-                .olabel = arcs[i].olabel,
-                .weight = arcs[i].weight,
-                .nextstate = arcs[i].nextstate,
+export fn fst_mutable_set_start(fst: ?*FstMutable, state: u32) FstStatus {
+    const f = unwrapMut(fst) orelse return .err_invalid_arg;
+    if (state != no_state and state >= f.fst.numStates()) return .err_invalid_state;
+    f.fst.setStart(state);
+    return .ok;
+}
+
+export fn fst_mutable_set_final(fst: ?*FstMutable, state: u32, weight: f64) FstStatus {
+    const f = unwrapMut(fst) orelse return .err_invalid_arg;
+    if (state >= f.fst.numStates()) return .err_invalid_state;
+    const w = W.init(weight);
+    if (!w.isValid()) return .err_invalid_arg;
+    f.fst.setFinal(state, w.canonicalize());
+    return .ok;
+}
+
+export fn fst_mutable_add_arc(
+    fst: ?*FstMutable,
+    src: u32,
+    ilabel: u32,
+    olabel: u32,
+    weight: f64,
+    nextstate: u32,
+) FstStatus {
+    const f = unwrapMut(fst) orelse return .err_invalid_arg;
+    const n = f.fst.numStates();
+    if (src >= n or nextstate >= n) return .err_invalid_state;
+    const w = W.init(weight);
+    if (!w.isValid()) return .err_invalid_arg;
+    f.fst.addArc(src, A.init(ilabel, olabel, w.canonicalize(), nextstate)) catch |err| return mapOpError(err);
+    return .ok;
+}
+
+// ── MutableFst queries ──
+
+export fn fst_mutable_start(fst: ?*const FstMutable) u32 {
+    const f = unwrapConstMut(fst) orelse return FST_NO_STATE;
+    return f.fst.start();
+}
+
+export fn fst_mutable_num_states(fst: ?*const FstMutable) u32 {
+    const f = unwrapConstMut(fst) orelse return 0;
+    return @intCast(f.fst.numStates());
+}
+
+export fn fst_mutable_total_arcs(fst: ?*const FstMutable) usize {
+    const f = unwrapConstMut(fst) orelse return 0;
+    return f.fst.totalArcs();
+}
+
+export fn fst_mutable_num_arcs(fst: ?*const FstMutable, state: u32) u32 {
+    const f = unwrapConstMut(fst) orelse return 0;
+    if (state >= f.fst.numStates()) return 0;
+    return @intCast(f.fst.numArcs(state));
+}
+
+export fn fst_mutable_final_weight(fst: ?*const FstMutable, state: u32) f64 {
+    const f = unwrapConstMut(fst) orelse return W.zero.value;
+    if (state >= f.fst.numStates()) return W.zero.value;
+    return f.fst.finalWeight(state).value;
+}
+
+export fn fst_mutable_get_arcs(
+    fst: ?*const FstMutable,
+    state: u32,
+    buf: ?[*]FstArc,
+    cap: usize,
+    out_len: ?*usize,
+) FstStatus {
+    const len_ptr = out_len orelse return .err_invalid_arg;
+    len_ptr.* = 0;
+    const f = unwrapConstMut(fst) orelse return .err_invalid_arg;
+    if (buf == null and cap > 0) return .err_invalid_arg;
+    if (state >= f.fst.numStates()) return .err_invalid_state;
+
+    const arcs = f.fst.arcs(state);
+    len_ptr.* = arcs.len;
+    if (cap < arcs.len) return .err_buffer_too_small;
+    if (arcs.len > 0) {
+        const dst = buf.?[0..arcs.len];
+        for (arcs, 0..) |a, i| {
+            dst[i] = .{
+                .ilabel = a.ilabel,
+                .olabel = a.olabel,
+                .weight = a.weight.value,
+                .nextstate = a.nextstate,
             };
         }
     }
-    return count;
+    return .ok;
 }
 
-// ── I/O ──
+// ── Frozen Fst lifecycle, I/O & queries ──
 
-export fn fst_read_text(path: ?[*:0]const u8) callconv(.c) Handle {
-    const p = path orelse return invalid_handle;
-    const content = std.Io.Dir.cwd().readFileAlloc(defaultIo(), std.mem.span(p), alloc, .limited(64 * 1024 * 1024)) catch return invalid_handle;
+export fn fst_freeze(src: ?*const FstMutable, out: ?*?*Fst) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const s = unwrapConstMut(src) orelse return .err_invalid_arg;
+
+    const frozen = FrozenFst.fromMutable(alloc, &s.fst) catch |err| return mapOpError(err);
+    out_ptr.* = boxFrozen(frozen) catch return .err_oom;
+    return .ok;
+}
+
+export fn fst_free(fst: ?*Fst) void {
+    const f = unwrapFstOrMutFree(FstImpl, MAGIC_FST, fst) orelse return;
+    f.magic = MAGIC_FREED;
+    f.index.deinit();
+    f.graph.deinit();
+    alloc.destroy(f);
+}
+
+export fn fst_load(path: ?[*:0]const u8, out: ?*?*Fst) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const p = path orelse return .err_invalid_arg;
+
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const graph = io_binary.readBinary(W, alloc, threaded.io(), std.mem.span(p)) catch |err| {
+        return mapIoError(err);
+    };
+    out_ptr.* = boxFrozen(graph) catch return .err_oom;
+    return .ok;
+}
+
+export fn fst_from_bytes(bytes: ?[*]const u8, len: usize, out: ?*?*Fst) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const slice = sliceFromOptionalConst(bytes, len) orelse return .err_invalid_arg;
+
+    const graph = FrozenFst.fromBytes(alloc, slice) catch |err| return mapOpError(err);
+    out_ptr.* = boxFrozen(graph) catch return .err_oom;
+    return .ok;
+}
+
+export fn fst_save(fst: ?*const Fst, path: ?[*:0]const u8) FstStatus {
+    const f = unwrapConstFst(fst) orelse return .err_invalid_arg;
+    const p = path orelse return .err_invalid_arg;
+
+    var threaded = std.Io.Threaded.init_single_threaded;
+    io_binary.writeBinary(W, &f.graph, threaded.io(), std.mem.span(p)) catch |err| {
+        return mapIoError(err);
+    };
+    return .ok;
+}
+
+export fn fst_read_text(path: ?[*:0]const u8, out: ?*?*FstMutable) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const p = path orelse return .err_invalid_arg;
+
+    var threaded = std.Io.Threaded.init_single_threaded;
+    const content = std.Io.Dir.cwd().readFileAlloc(
+        threaded.io(),
+        std.mem.span(p),
+        alloc,
+        .limited(256 * 1024 * 1024),
+    ) catch |err| return mapIoError(err);
     defer alloc.free(content);
 
-    var fst = io_text.readText(W, alloc, content) catch return invalid_handle;
-    api_mutex.lock();
-    const h = newMutableHandle(fst);
-    api_mutex.unlock();
-    if (h == invalid_handle) fst.deinit();
-    return h;
-}
-
-export fn fst_load(path: ?[*:0]const u8) callconv(.c) Handle {
-    const p = path orelse return invalid_handle;
-    const slice = std.mem.span(p);
-    var fst = io_binary.readBinary(W, alloc, defaultIo(), slice) catch return invalid_handle;
-    api_mutex.lock();
-    const h = newFstHandle(fst);
-    api_mutex.unlock();
-    if (h == invalid_handle) fst.deinit();
-    return h;
-}
-
-export fn fst_load_openfst(path: ?[*:0]const u8) callconv(.c) Handle {
-    const p = path orelse return invalid_handle;
-    const slice = std.mem.span(p);
-    var fst = loadOpenFstViaFstPrint(slice) catch return invalid_handle;
-    api_mutex.lock();
-    const h = newFstHandle(fst);
-    api_mutex.unlock();
-    if (h == invalid_handle) fst.deinit();
-    return h;
-}
-
-export fn fst_save(handle: Handle, path: ?[*:0]const u8) callconv(.c) FstError {
-    const p = path orelse return .invalid_arg;
-    api_mutex.lock();
-    const h = fst_table.getConst(handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    var snapshot = cloneFstOwned(h) catch {
-        api_mutex.unlock();
-        return .oom;
-    };
-    api_mutex.unlock();
-    defer snapshot.deinit();
-
-    io_binary.writeBinary(W, &snapshot, defaultIo(), std.mem.span(p)) catch return .io_error;
+    const m = io_text.readText(W, alloc, content) catch |err| return mapOpError(err);
+    out_ptr.* = boxMutable(m) catch return .err_oom;
     return .ok;
 }
 
-// ── Operations ──
-
-export fn fst_compose(a_handle: Handle, b_handle: Handle) callconv(.c) Handle {
-    api_mutex.lock();
-    const ha = mutable_table.getConst(a_handle) orelse {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    var a_snapshot = cloneMutableOwned(ha) catch {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    const hb = mutable_table.getConst(b_handle) orelse {
-        a_snapshot.deinit();
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    var b_snapshot = cloneMutableOwned(hb) catch {
-        a_snapshot.deinit();
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    api_mutex.unlock();
-    defer a_snapshot.deinit();
-    defer b_snapshot.deinit();
-
-    var result = compose_mod.compose(W, alloc, &a_snapshot, &b_snapshot) catch return invalid_handle;
-    api_mutex.lock();
-    const h = newMutableHandle(result);
-    api_mutex.unlock();
-    if (h == invalid_handle) result.deinit();
-    return h;
+export fn fst_start(fst: ?*const Fst) u32 {
+    const f = unwrapConstFst(fst) orelse return FST_NO_STATE;
+    return f.graph.start();
 }
 
-export fn fst_compose_frozen(a_handle: Handle, b_handle: Handle) callconv(.c) Handle {
-    const trace = isComposeTraceEnabled();
-    const t0: i128 = if (trace) traceNowNs() else 0;
-
-    api_mutex.lock();
-    const ha = mutable_table.getConst(a_handle) orelse {
-        api_mutex.unlock();
-        if (trace) traceComposeFrozen("invalid_a", a_handle, b_handle, 0, 0, 0, 0, traceNowNs() - t0);
-        return invalid_handle;
-    };
-    var a_snapshot = cloneMutableOwned(ha) catch {
-        api_mutex.unlock();
-        if (trace) traceComposeFrozen("clone_a_oom", a_handle, b_handle, 0, 0, 0, 0, traceNowNs() - t0);
-        return invalid_handle;
-    };
-    const hb = fst_table.pinConst(b_handle) orelse {
-        a_snapshot.deinit();
-        api_mutex.unlock();
-        if (trace) {
-            traceComposeFrozen(
-                "invalid_b",
-                a_handle,
-                b_handle,
-                a_snapshot.numStates(),
-                mutableTotalArcs(&a_snapshot),
-                0,
-                0,
-                traceNowNs() - t0,
-            );
-        }
-        return invalid_handle;
-    };
-    api_mutex.unlock();
-    defer a_snapshot.deinit();
-    defer {
-        api_mutex.lock();
-        _ = fst_table.unpin(b_handle, &fstDeinit);
-        api_mutex.unlock();
-    }
-
-    const in_states: usize = if (trace) a_snapshot.numStates() else 0;
-    const in_arcs: usize = if (trace) mutableTotalArcs(&a_snapshot) else 0;
-
-    var result = compose_mod.compose(W, alloc, &a_snapshot, hb) catch {
-        if (trace) traceComposeFrozen("compose_error", a_handle, b_handle, in_states, in_arcs, 0, 0, traceNowNs() - t0);
-        return invalid_handle;
-    };
-    if (trace) {
-        traceComposeFrozen(
-            "ok",
-            a_handle,
-            b_handle,
-            in_states,
-            in_arcs,
-            result.numStates(),
-            mutableTotalArcs(&result),
-            traceNowNs() - t0,
-        );
-    }
-    api_mutex.lock();
-    const h = newMutableHandle(result);
-    api_mutex.unlock();
-    if (h == invalid_handle) {
-        if (trace) traceComposeFrozen("new_handle_oom", a_handle, b_handle, in_states, in_arcs, result.numStates(), mutableTotalArcs(&result), traceNowNs() - t0);
-        result.deinit();
-    }
-    return h;
+export fn fst_num_states(fst: ?*const Fst) u32 {
+    const f = unwrapConstFst(fst) orelse return 0;
+    return f.graph.numStates();
 }
 
-export fn fst_compose_frozen_shortest_path(a_handle: Handle, b_handle: Handle, n: u32) callconv(.c) Handle {
-    const trace = isComposeTraceEnabled();
-    const t0: i128 = if (trace) traceNowNs() else 0;
-
-    api_mutex.lock();
-    const ha = mutable_table.getConst(a_handle) orelse {
-        api_mutex.unlock();
-        if (trace) traceComposeFrozen("sp_invalid_a", a_handle, b_handle, 0, 0, 0, 0, traceNowNs() - t0);
-        return invalid_handle;
-    };
-    var a_snapshot = cloneMutableOwned(ha) catch {
-        api_mutex.unlock();
-        if (trace) traceComposeFrozen("sp_clone_a_oom", a_handle, b_handle, 0, 0, 0, 0, traceNowNs() - t0);
-        return invalid_handle;
-    };
-    const hb = fst_table.pinConst(b_handle) orelse {
-        a_snapshot.deinit();
-        api_mutex.unlock();
-        if (trace) {
-            traceComposeFrozen(
-                "sp_invalid_b",
-                a_handle,
-                b_handle,
-                a_snapshot.numStates(),
-                mutableTotalArcs(&a_snapshot),
-                0,
-                0,
-                traceNowNs() - t0,
-            );
-        }
-        return invalid_handle;
-    };
-    api_mutex.unlock();
-    defer a_snapshot.deinit();
-    defer {
-        api_mutex.lock();
-        _ = fst_table.unpin(b_handle, &fstDeinit);
-        api_mutex.unlock();
-    }
-
-    const in_states: usize = if (trace) a_snapshot.numStates() else 0;
-    const in_arcs: usize = if (trace) mutableTotalArcs(&a_snapshot) else 0;
-
-    var result = compose_shortest_path_mod.composeShortestPath(W, alloc, &a_snapshot, hb, n) catch {
-        if (trace) traceComposeFrozen("sp_compose_error", a_handle, b_handle, in_states, in_arcs, 0, 0, traceNowNs() - t0);
-        return invalid_handle;
-    };
-    if (trace) {
-        traceComposeFrozen(
-            "sp_ok",
-            a_handle,
-            b_handle,
-            in_states,
-            in_arcs,
-            result.numStates(),
-            mutableTotalArcs(&result),
-            traceNowNs() - t0,
-        );
-    }
-    api_mutex.lock();
-    const h = newMutableHandle(result);
-    api_mutex.unlock();
-    if (h == invalid_handle) {
-        if (trace) traceComposeFrozen("sp_new_handle_oom", a_handle, b_handle, in_states, in_arcs, result.numStates(), mutableTotalArcs(&result), traceNowNs() - t0);
-        result.deinit();
-    }
-    return h;
+export fn fst_total_arcs(fst: ?*const Fst) usize {
+    const f = unwrapConstFst(fst) orelse return 0;
+    return f.graph.totalArcs();
 }
 
-export fn fst_determinize(handle: Handle) callconv(.c) Handle {
-    api_mutex.lock();
-    const h = mutable_table.getConst(handle) orelse {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    var snapshot = cloneMutableOwned(h) catch {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    api_mutex.unlock();
-    defer snapshot.deinit();
-
-    var result = determinize_mod.determinize(W, alloc, &snapshot) catch return invalid_handle;
-    api_mutex.lock();
-    const rh = newMutableHandle(result);
-    api_mutex.unlock();
-    if (rh == invalid_handle) result.deinit();
-    return rh;
+export fn fst_num_arcs(fst: ?*const Fst, state: u32) u32 {
+    const f = unwrapConstFst(fst) orelse return 0;
+    if (state >= f.graph.numStates()) return 0;
+    return f.graph.numArcs(state);
 }
 
-export fn fst_minimize(handle: Handle) callconv(.c) FstError {
-    api_mutex.lock();
-    const h = mutable_table.getConst(handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    const expect_generation = mutable_table.generation(handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    var snapshot = cloneMutableOwned(h) catch {
-        api_mutex.unlock();
-        return .oom;
-    };
-    api_mutex.unlock();
-
-    var keep_snapshot = true;
-    defer if (keep_snapshot) snapshot.deinit();
-    minimize_mod.minimize(W, alloc, &snapshot) catch return .oom;
-
-    api_mutex.lock();
-    const dst = mutable_table.get(handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    const current_generation = mutable_table.generation(handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    if (current_generation != expect_generation) {
-        api_mutex.unlock();
-        return .invalid_arg;
-    }
-    var old = dst.*;
-    dst.* = snapshot;
-    keep_snapshot = false;
-    _ = mutable_table.bumpGeneration(handle);
-    api_mutex.unlock();
-    old.deinit();
-    return .ok;
+export fn fst_final_weight(fst: ?*const Fst, state: u32) f64 {
+    const f = unwrapConstFst(fst) orelse return W.zero.value;
+    if (state >= f.graph.numStates()) return W.zero.value;
+    return f.graph.finalWeight(state).value;
 }
 
-export fn fst_rm_epsilon(handle: Handle) callconv(.c) Handle {
-    api_mutex.lock();
-    const h = mutable_table.getConst(handle) orelse {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    var snapshot = cloneMutableOwned(h) catch {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    api_mutex.unlock();
-    defer snapshot.deinit();
+export fn fst_get_arcs(
+    fst: ?*const Fst,
+    state: u32,
+    buf: ?[*]FstArc,
+    cap: usize,
+    out_len: ?*usize,
+) FstStatus {
+    const len_ptr = out_len orelse return .err_invalid_arg;
+    len_ptr.* = 0;
+    const f = unwrapConstFst(fst) orelse return .err_invalid_arg;
+    if (buf == null and cap > 0) return .err_invalid_arg;
+    if (state >= f.graph.numStates()) return .err_invalid_state;
 
-    var result = rm_epsilon_mod.rmEpsilon(W, alloc, &snapshot) catch return invalid_handle;
-    api_mutex.lock();
-    const rh = newMutableHandle(result);
-    api_mutex.unlock();
-    if (rh == invalid_handle) result.deinit();
-    return rh;
-}
-
-export fn fst_shortest_path(handle: Handle, n: u32) callconv(.c) Handle {
-    api_mutex.lock();
-    const h = mutable_table.getConst(handle) orelse {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    var snapshot = cloneMutableOwned(h) catch {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    api_mutex.unlock();
-    defer snapshot.deinit();
-
-    var result = shortest_path_mod.shortestPath(W, alloc, &snapshot, n) catch return invalid_handle;
-    api_mutex.lock();
-    const rh = newMutableHandle(result);
-    api_mutex.unlock();
-    if (rh == invalid_handle) result.deinit();
-    return rh;
-}
-
-export fn fst_union(a_handle: Handle, b_handle: Handle) callconv(.c) FstError {
-    api_mutex.lock();
-    const ha = mutable_table.getConst(a_handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    const expect_generation = mutable_table.generation(a_handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    var a_snapshot = cloneMutableOwned(ha) catch {
-        api_mutex.unlock();
-        return .oom;
-    };
-    const hb = mutable_table.getConst(b_handle) orelse {
-        a_snapshot.deinit();
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    var b_snapshot = cloneMutableOwned(hb) catch {
-        a_snapshot.deinit();
-        api_mutex.unlock();
-        return .oom;
-    };
-    api_mutex.unlock();
-
-    var keep_a_snapshot = true;
-    defer if (keep_a_snapshot) a_snapshot.deinit();
-    defer b_snapshot.deinit();
-    union_mod.union_(W, &a_snapshot, &b_snapshot) catch return .oom;
-
-    api_mutex.lock();
-    const dst = mutable_table.get(a_handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    const current_generation = mutable_table.generation(a_handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    if (current_generation != expect_generation) {
-        api_mutex.unlock();
-        return .invalid_arg;
-    }
-    var old = dst.*;
-    dst.* = a_snapshot;
-    keep_a_snapshot = false;
-    _ = mutable_table.bumpGeneration(a_handle);
-    api_mutex.unlock();
-    old.deinit();
-    return .ok;
-}
-
-export fn fst_concat(a_handle: Handle, b_handle: Handle) callconv(.c) FstError {
-    api_mutex.lock();
-    const ha = mutable_table.getConst(a_handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    const expect_generation = mutable_table.generation(a_handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    var a_snapshot = cloneMutableOwned(ha) catch {
-        api_mutex.unlock();
-        return .oom;
-    };
-    const hb = mutable_table.getConst(b_handle) orelse {
-        a_snapshot.deinit();
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    var b_snapshot = cloneMutableOwned(hb) catch {
-        a_snapshot.deinit();
-        api_mutex.unlock();
-        return .oom;
-    };
-    api_mutex.unlock();
-
-    var keep_a_snapshot = true;
-    defer if (keep_a_snapshot) a_snapshot.deinit();
-    defer b_snapshot.deinit();
-    concat_mod.concat(W, &a_snapshot, &b_snapshot) catch return .oom;
-
-    api_mutex.lock();
-    const dst = mutable_table.get(a_handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    const current_generation = mutable_table.generation(a_handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    if (current_generation != expect_generation) {
-        api_mutex.unlock();
-        return .invalid_arg;
-    }
-    var old = dst.*;
-    dst.* = a_snapshot;
-    keep_a_snapshot = false;
-    _ = mutable_table.bumpGeneration(a_handle);
-    api_mutex.unlock();
-    old.deinit();
-    return .ok;
-}
-
-export fn fst_closure(handle: Handle, closure_type: c_int) callconv(.c) FstError {
-    const ct: closure_mod.ClosureType = switch (closure_type) {
-        0 => .star,
-        1 => .plus,
-        2 => .ques,
-        else => return .invalid_arg,
-    };
-
-    api_mutex.lock();
-    const h = mutable_table.getConst(handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    const expect_generation = mutable_table.generation(handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    var snapshot = cloneMutableOwned(h) catch {
-        api_mutex.unlock();
-        return .oom;
-    };
-    api_mutex.unlock();
-
-    var keep_snapshot = true;
-    defer if (keep_snapshot) snapshot.deinit();
-    closure_mod.closure(W, &snapshot, ct) catch return .oom;
-
-    api_mutex.lock();
-    const dst = mutable_table.get(handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    const current_generation = mutable_table.generation(handle) orelse {
-        api_mutex.unlock();
-        return .invalid_arg;
-    };
-    if (current_generation != expect_generation) {
-        api_mutex.unlock();
-        return .invalid_arg;
-    }
-    var old = dst.*;
-    dst.* = snapshot;
-    keep_snapshot = false;
-    _ = mutable_table.bumpGeneration(handle);
-    api_mutex.unlock();
-    old.deinit();
-    return .ok;
-}
-
-export fn fst_invert(handle: Handle) callconv(.c) void {
-    api_mutex.lock();
-    const h = mutable_table.getConst(handle) orelse {
-        api_mutex.unlock();
-        return;
-    };
-    const expect_generation = mutable_table.generation(handle) orelse {
-        api_mutex.unlock();
-        return;
-    };
-    var snapshot = cloneMutableOwned(h) catch {
-        api_mutex.unlock();
-        return;
-    };
-    api_mutex.unlock();
-
-    var keep_snapshot = true;
-    defer if (keep_snapshot) snapshot.deinit();
-    invert_mod.invert(W, &snapshot);
-
-    api_mutex.lock();
-    const dst = mutable_table.get(handle) orelse {
-        api_mutex.unlock();
-        return;
-    };
-    const current_generation = mutable_table.generation(handle) orelse {
-        api_mutex.unlock();
-        return;
-    };
-    if (current_generation != expect_generation) {
-        api_mutex.unlock();
-        return;
-    }
-    var old = dst.*;
-    dst.* = snapshot;
-    keep_snapshot = false;
-    _ = mutable_table.bumpGeneration(handle);
-    api_mutex.unlock();
-    old.deinit();
-}
-
-export fn fst_optimize(handle: Handle) callconv(.c) Handle {
-    api_mutex.lock();
-    const h = mutable_table.getConst(handle) orelse {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    var snapshot = cloneMutableOwned(h) catch {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    api_mutex.unlock();
-    defer snapshot.deinit();
-
-    var result = optimize_mod.optimize(W, alloc, &snapshot) catch return invalid_handle;
-    api_mutex.lock();
-    const rh = newMutableHandle(result);
-    api_mutex.unlock();
-    if (rh == invalid_handle) result.deinit();
-    return rh;
-}
-
-export fn fst_cdrewrite(tau_h: Handle, lambda_h: Handle, rho_h: Handle, sigma_h: Handle) callconv(.c) Handle {
-    api_mutex.lock();
-    const t = mutable_table.getConst(tau_h) orelse {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    var t_snapshot = cloneMutableOwned(t) catch {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    const l = mutable_table.getConst(lambda_h) orelse {
-        t_snapshot.deinit();
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    var l_snapshot = cloneMutableOwned(l) catch {
-        t_snapshot.deinit();
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    const r = mutable_table.getConst(rho_h) orelse {
-        l_snapshot.deinit();
-        t_snapshot.deinit();
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    var r_snapshot = cloneMutableOwned(r) catch {
-        l_snapshot.deinit();
-        t_snapshot.deinit();
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    const s = mutable_table.getConst(sigma_h) orelse {
-        r_snapshot.deinit();
-        l_snapshot.deinit();
-        t_snapshot.deinit();
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    var s_snapshot = cloneMutableOwned(s) catch {
-        r_snapshot.deinit();
-        l_snapshot.deinit();
-        t_snapshot.deinit();
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    api_mutex.unlock();
-    defer t_snapshot.deinit();
-    defer l_snapshot.deinit();
-    defer r_snapshot.deinit();
-    defer s_snapshot.deinit();
-
-    var result = rewrite_mod.cdrewrite(W, alloc, &t_snapshot, &l_snapshot, &r_snapshot, &s_snapshot) catch return invalid_handle;
-    api_mutex.lock();
-    const rh = newMutableHandle(result);
-    api_mutex.unlock();
-    if (rh == invalid_handle) result.deinit();
-    return rh;
-}
-
-export fn fst_difference(a_handle: Handle, b_handle: Handle) callconv(.c) Handle {
-    api_mutex.lock();
-    const ha = mutable_table.getConst(a_handle) orelse {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    var a_snapshot = cloneMutableOwned(ha) catch {
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    const hb = mutable_table.getConst(b_handle) orelse {
-        a_snapshot.deinit();
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    var b_snapshot = cloneMutableOwned(hb) catch {
-        a_snapshot.deinit();
-        api_mutex.unlock();
-        return invalid_handle;
-    };
-    api_mutex.unlock();
-    defer a_snapshot.deinit();
-    defer b_snapshot.deinit();
-
-    var result = difference_mod.difference(W, alloc, &a_snapshot, &b_snapshot) catch return invalid_handle;
-    api_mutex.lock();
-    const h = newMutableHandle(result);
-    api_mutex.unlock();
-    if (h == invalid_handle) result.deinit();
-    return h;
-}
-
-export fn fst_replace(root_handle: Handle, labels: ?[*]const u32, fst_handles: ?[*]const Handle, num_pairs: u32) callconv(.c) Handle {
-    const lbl_ptr = labels orelse return invalid_handle;
-    const fst_ptr = fst_handles orelse return invalid_handle;
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const labels_copy = arena.dupe(u32, lbl_ptr[0..num_pairs]) catch return invalid_handle;
-    const handles_copy = arena.dupe(Handle, fst_ptr[0..num_pairs]) catch return invalid_handle;
-
-    const snapshots = alloc.alloc(MutableFst, num_pairs) catch return invalid_handle;
-    defer alloc.free(snapshots);
-    var cloned_count: usize = 0;
-    defer {
-        for (0..cloned_count) |i| {
-            snapshots[i].deinit();
+    const r = f.graph.stateArcRange(state);
+    const n = r.end - r.start;
+    len_ptr.* = n;
+    if (cap < n) return .err_buffer_too_small;
+    if (n > 0) {
+        const ils = f.graph.ilabels();
+        const ols = f.graph.olabels();
+        const nss = f.graph.nextstates();
+        const ws = f.graph.weights();
+        const dst = buf.?[0..n];
+        for (0..n) |i| {
+            const gi = r.start + i;
+            dst[i] = .{
+                .ilabel = ils[gi],
+                .olabel = ols[gi],
+                .weight = ws[gi],
+                .nextstate = nss[gi],
+            };
         }
     }
+    return .ok;
+}
 
-    api_mutex.lock();
-    const root = mutable_table.getConst(root_handle) orelse {
-        api_mutex.unlock();
-        return invalid_handle;
+// ── High-speed byte transduction ──
+
+export fn fst_scratch_new() ?*FstScratch {
+    const impl = alloc.create(FstScratchImpl) catch return null;
+    impl.* = .{
+        .magic = MAGIC_SCR,
+        .scratch = TransduceScratch.init(alloc),
     };
-    var root_snapshot = cloneMutableOwned(root) catch {
-        api_mutex.unlock();
-        return invalid_handle;
+    return @ptrCast(impl);
+}
+
+export fn fst_scratch_free(scratch: ?*FstScratch) void {
+    const s = unwrapFstOrMutFree(FstScratchImpl, MAGIC_SCR, scratch) orelse return;
+    s.magic = MAGIC_FREED;
+    s.scratch.deinit();
+    alloc.destroy(s);
+}
+
+export fn fst_transduce(
+    fst: ?*const Fst,
+    input: ?[*]const u8,
+    input_len: usize,
+    out_buf: ?[*]u8,
+    out_cap: usize,
+    out_len: ?*usize,
+    scratch: ?*FstScratch,
+) FstStatus {
+    const len_ptr = out_len orelse return .err_invalid_arg;
+    len_ptr.* = 0;
+
+    const f = unwrapConstFst(fst) orelse return .err_invalid_arg;
+    const in_slice = sliceFromOptionalConst(input, input_len) orelse return .err_invalid_arg;
+    const out_slice = sliceFromOptionalMut(out_buf, out_cap) orelse return .err_invalid_arg;
+
+    var temp_scratch: ?TransduceScratch = null;
+    defer if (temp_scratch) |*ts| ts.deinit();
+
+    const ws: *TransduceScratch = if (scratch) |sc| blk: {
+        const impl = unwrapScratch(sc) orelse return .err_invalid_arg;
+        break :blk &impl.scratch;
+    } else blk: {
+        temp_scratch = TransduceScratch.init(alloc);
+        break :blk &temp_scratch.?;
     };
+
+    var req_len: usize = 0;
+    const res = transduce_mod.transduceIntoBuffer(
+        W,
+        &f.graph,
+        &f.index,
+        in_slice,
+        out_slice,
+        &req_len,
+        ws,
+    ) catch |err| {
+        if (err == error.BufferTooSmall) {
+            len_ptr.* = req_len;
+        }
+        return mapOpError(err);
+    };
+
+    len_ptr.* = res.len;
+    return .ok;
+}
+
+// ── In-place mutating operations ──
+
+export fn fst_union(a: ?*FstMutable, b: ?*const FstMutable) FstStatus {
+    const fa = unwrapMut(a) orelse return .err_invalid_arg;
+    const fb = unwrapConstMut(b) orelse return .err_invalid_arg;
+    union_mod.union_(W, &fa.fst, &fb.fst) catch |err| return mapOpError(err);
+    return .ok;
+}
+
+export fn fst_concat(a: ?*FstMutable, b: ?*const FstMutable) FstStatus {
+    const fa = unwrapMut(a) orelse return .err_invalid_arg;
+    const fb = unwrapConstMut(b) orelse return .err_invalid_arg;
+    concat_mod.concat(W, &fa.fst, &fb.fst) catch |err| return mapOpError(err);
+    return .ok;
+}
+
+export fn fst_closure(fst: ?*FstMutable, ctype: FstClosureType) FstStatus {
+    const f = unwrapMut(fst) orelse return .err_invalid_arg;
+    const ztype: closure_mod.ClosureType = switch (ctype) {
+        .star => .star,
+        .plus => .plus,
+        .ques => .ques,
+        _ => return .err_invalid_arg,
+    };
+    closure_mod.closure(W, &f.fst, ztype) catch |err| return mapOpError(err);
+    return .ok;
+}
+
+export fn fst_invert(fst: ?*FstMutable) FstStatus {
+    const f = unwrapMut(fst) orelse return .err_invalid_arg;
+    invert_mod.invert(W, &f.fst);
+    return .ok;
+}
+
+export fn fst_project(fst: ?*FstMutable, side: FstProjectSide) FstStatus {
+    const f = unwrapMut(fst) orelse return .err_invalid_arg;
+    const zside: project_mod.ProjectType = switch (side) {
+        .input => .input,
+        .output => .output,
+        _ => return .err_invalid_arg,
+    };
+    project_mod.project(W, &f.fst, zside);
+    return .ok;
+}
+
+export fn fst_erase_output(fst: ?*FstMutable) FstStatus {
+    const f = unwrapMut(fst) orelse return .err_invalid_arg;
+    project_mod.eraseOutput(W, &f.fst);
+    return .ok;
+}
+
+export fn fst_minimize(fst: ?*FstMutable) FstStatus {
+    const f = unwrapMut(fst) orelse return .err_invalid_arg;
+    minimize_mod.minimize(W, alloc, &f.fst) catch |err| return mapOpError(err);
+    return .ok;
+}
+
+// ── Constructive operations ──
+
+export fn fst_compose(a: ?*const FstMutable, b: ?*const FstMutable, out: ?*?*FstMutable) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const fa = unwrapConstMut(a) orelse return .err_invalid_arg;
+    const fb = unwrapConstMut(b) orelse return .err_invalid_arg;
+
+    const res = compose_mod.compose(W, alloc, &fa.fst, &fb.fst) catch |err| return mapOpError(err);
+    out_ptr.* = boxMutable(res) catch return .err_oom;
+    return .ok;
+}
+
+export fn fst_compose_frozen(a: ?*const FstMutable, b: ?*const Fst, out: ?*?*FstMutable) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const fa = unwrapConstMut(a) orelse return .err_invalid_arg;
+    const fb = unwrapConstFst(b) orelse return .err_invalid_arg;
+
+    const res = compose_mod.compose(W, alloc, &fa.fst, &fb.graph) catch |err| return mapOpError(err);
+    out_ptr.* = boxMutable(res) catch return .err_oom;
+    return .ok;
+}
+
+export fn fst_determinize(fst: ?*const FstMutable, out: ?*?*FstMutable) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const f = unwrapConstMut(fst) orelse return .err_invalid_arg;
+
+    const res = determinize_mod.determinize(W, alloc, &f.fst) catch |err| return mapOpError(err);
+    out_ptr.* = boxMutable(res) catch return .err_oom;
+    return .ok;
+}
+
+export fn fst_rm_epsilon(fst: ?*const FstMutable, out: ?*?*FstMutable) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const f = unwrapConstMut(fst) orelse return .err_invalid_arg;
+
+    const res = rm_epsilon_mod.rmEpsilon(W, alloc, &f.fst) catch |err| return mapOpError(err);
+    out_ptr.* = boxMutable(res) catch return .err_oom;
+    return .ok;
+}
+
+export fn fst_shortest_path(fst: ?*const FstMutable, out: ?*?*FstMutable) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const f = unwrapConstMut(fst) orelse return .err_invalid_arg;
+
+    const res = shortest_path_mod.shortestPath(W, alloc, &f.fst) catch |err| return mapOpError(err);
+    out_ptr.* = boxMutable(res) catch return .err_oom;
+    return .ok;
+}
+
+export fn fst_connect(fst: ?*const FstMutable, out: ?*?*FstMutable) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const f = unwrapConstMut(fst) orelse return .err_invalid_arg;
+
+    const res = connect_mod.connect(W, alloc, &f.fst) catch |err| return mapOpError(err);
+    out_ptr.* = boxMutable(res) catch return .err_oom;
+    return .ok;
+}
+
+export fn fst_reverse(fst: ?*const FstMutable, out: ?*?*FstMutable) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const f = unwrapConstMut(fst) orelse return .err_invalid_arg;
+
+    const res = reverse_mod.reverse(W, alloc, &f.fst) catch |err| return mapOpError(err);
+    out_ptr.* = boxMutable(res) catch return .err_oom;
+    return .ok;
+}
+
+export fn fst_optimize(fst: ?*const FstMutable, out: ?*?*FstMutable) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const f = unwrapConstMut(fst) orelse return .err_invalid_arg;
+
+    const res = optimize_mod.optimize(W, alloc, &f.fst) catch |err| return mapOpError(err);
+    out_ptr.* = boxMutable(res) catch return .err_oom;
+    return .ok;
+}
+
+export fn fst_difference(a: ?*const FstMutable, b: ?*const FstMutable, out: ?*?*FstMutable) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const fa = unwrapConstMut(a) orelse return .err_invalid_arg;
+    const fb = unwrapConstMut(b) orelse return .err_invalid_arg;
+
+    const res = difference_mod.difference(W, alloc, &fa.fst, &fb.fst) catch |err| return mapOpError(err);
+    out_ptr.* = boxMutable(res) catch return .err_oom;
+    return .ok;
+}
+
+export fn fst_cdrewrite(
+    tau: ?*const FstMutable,
+    lambda: ?*const FstMutable,
+    rho: ?*const FstMutable,
+    sigma: ?*const FstMutable,
+    out: ?*?*FstMutable,
+) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const ft = unwrapConstMut(tau) orelse return .err_invalid_arg;
+    const fl = unwrapConstMut(lambda) orelse return .err_invalid_arg;
+    const fr = unwrapConstMut(rho) orelse return .err_invalid_arg;
+    const fs = unwrapConstMut(sigma) orelse return .err_invalid_arg;
+
+    const res = rewrite_mod.cdrewrite(W, alloc, &ft.fst, &fl.fst, &fr.fst, &fs.fst) catch |err| {
+        return mapOpError(err);
+    };
+    out_ptr.* = boxMutable(res) catch return .err_oom;
+    return .ok;
+}
+
+export fn fst_replace(
+    root: ?*const FstMutable,
+    labels: ?[*]const u32,
+    fsts: ?[*]const ?*const FstMutable,
+    num_pairs: usize,
+    out: ?*?*FstMutable,
+) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const fr = unwrapConstMut(root) orelse return .err_invalid_arg;
+    if (num_pairs > 0 and (labels == null or fsts == null)) return .err_invalid_arg;
+
+    const pairs = alloc.alloc(replace_mod.ReplacePair(W), num_pairs) catch return .err_oom;
+    defer alloc.free(pairs);
+
     for (0..num_pairs) |i| {
-        const fst_h = mutable_table.getConst(handles_copy[i]) orelse {
-            root_snapshot.deinit();
-            api_mutex.unlock();
-            return invalid_handle;
+        const sub = unwrapConstMut(fsts.?[i]) orelse return .err_invalid_arg;
+        pairs[i] = .{
+            .label = labels.?[i],
+            .fst = &sub.fst,
         };
-        snapshots[i] = cloneMutableOwned(fst_h) catch {
-            root_snapshot.deinit();
-            api_mutex.unlock();
-            return invalid_handle;
-        };
-        cloned_count += 1;
-    }
-    api_mutex.unlock();
-    defer root_snapshot.deinit();
-
-    const pairs = arena.alloc(replace_mod.ReplacePair(W), num_pairs) catch return invalid_handle;
-    for (0..num_pairs) |i| {
-        pairs[i] = .{ .label = labels_copy[i], .fst = &snapshots[i] };
     }
 
-    var result = replace_mod.replace(W, alloc, &root_snapshot, pairs) catch return invalid_handle;
-    api_mutex.lock();
-    const h = newMutableHandle(result);
-    api_mutex.unlock();
-    if (h == invalid_handle) result.deinit();
-    return h;
-}
-
-export fn fst_project(handle: Handle, side: c_int) callconv(.c) void {
-    const pt: project_mod.ProjectType = switch (side) {
-        0 => .input,
-        1 => .output,
-        else => return,
-    };
-
-    api_mutex.lock();
-    const h = mutable_table.getConst(handle) orelse {
-        api_mutex.unlock();
-        return;
-    };
-    const expect_generation = mutable_table.generation(handle) orelse {
-        api_mutex.unlock();
-        return;
-    };
-    var snapshot = cloneMutableOwned(h) catch {
-        api_mutex.unlock();
-        return;
-    };
-    api_mutex.unlock();
-
-    var keep_snapshot = true;
-    defer if (keep_snapshot) snapshot.deinit();
-    project_mod.project(W, &snapshot, pt);
-
-    api_mutex.lock();
-    const dst = mutable_table.get(handle) orelse {
-        api_mutex.unlock();
-        return;
-    };
-    const current_generation = mutable_table.generation(handle) orelse {
-        api_mutex.unlock();
-        return;
-    };
-    if (current_generation != expect_generation) {
-        api_mutex.unlock();
-        return;
-    }
-    var old = dst.*;
-    dst.* = snapshot;
-    keep_snapshot = false;
-    _ = mutable_table.bumpGeneration(handle);
-    api_mutex.unlock();
-    old.deinit();
+    const res = replace_mod.replace(W, alloc, &fr.fst, pairs) catch |err| return mapOpError(err);
+    out_ptr.* = boxMutable(res) catch return .err_oom;
+    return .ok;
 }
 
 // ── String utilities ──
 
-export fn fst_compile_string(input: ?[*]const u8, len: u32) callconv(.c) Handle {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const i = input orelse return invalid_handle;
-    var fst = string_mod.compileString(W, alloc, i[0..len]) catch return invalid_handle;
-    const h = newMutableHandle(fst);
-    if (h == invalid_handle) fst.deinit();
-    return h;
+export fn fst_compile_string(input: ?[*]const u8, len: usize, out: ?*?*FstMutable) FstStatus {
+    return fst_compile_string_pair(input, len, input, len, out);
 }
 
-export fn fst_print_string(handle: Handle, buf: ?[*]u8, buf_len: u32) callconv(.c) i32 {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = mutable_table.getConst(handle) orelse return -1;
-    const result = string_mod.printString(W, alloc, h) catch return -1;
-    const s = result orelse return -1;
-    defer alloc.free(s);
+export fn fst_compile_string_pair(
+    input: ?[*]const u8,
+    input_len: usize,
+    output: ?[*]const u8,
+    output_len: usize,
+    out: ?*?*FstMutable,
+) FstStatus {
+    if (out) |o| o.* = null;
+    const out_ptr = out orelse return .err_invalid_arg;
+    const in_slice = sliceFromOptionalConst(input, input_len) orelse return .err_invalid_arg;
+    const out_slice = sliceFromOptionalConst(output, output_len) orelse return .err_invalid_arg;
 
-    if (s.len > buf_len) return -1;
-    if (buf) |b| {
-        @memcpy(b[0..s.len], s);
-    }
-    return @intCast(s.len);
+    const m = string_mod.compileStringTransducer(W, alloc, in_slice, out_slice) catch |err| {
+        return mapOpError(err);
+    };
+    out_ptr.* = boxMutable(m) catch return .err_oom;
+    return .ok;
 }
 
-export fn fst_print_output_string(handle: Handle, buf: ?[*]u8, buf_len: u32) callconv(.c) i32 {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = mutable_table.getConst(handle) orelse return -1;
-    const result = string_mod.printOutputString(W, alloc, h) catch return -1;
-    const s = result orelse return -1;
-    defer alloc.free(s);
+fn printTapeCommon(
+    fst: ?*const FstMutable,
+    out_buf: ?[*]u8,
+    out_cap: usize,
+    out_len: ?*usize,
+    comptime output_tape: bool,
+) FstStatus {
+    const len_ptr = out_len orelse return .err_invalid_arg;
+    len_ptr.* = 0;
+    const f = unwrapConstMut(fst) orelse return .err_invalid_arg;
+    if (out_buf == null and out_cap > 0) return .err_invalid_arg;
 
-    if (s.len > buf_len) return -1;
-    if (buf) |b| {
-        @memcpy(b[0..s.len], s);
-    }
-    return @intCast(s.len);
+    const str = if (output_tape)
+        string_mod.printOutputString(W, alloc, &f.fst) catch |err| return mapOpError(err)
+    else
+        string_mod.printString(W, alloc, &f.fst) catch |err| return mapOpError(err);
+    defer alloc.free(str);
+
+    return copyBytesOut(str, out_buf, out_cap, len_ptr);
 }
 
-// ── Mutable query (for C consumers) ──
-
-export fn fst_mutable_start(handle: Handle) callconv(.c) u32 {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = mutable_table.getConst(handle) orelse return no_state;
-    return h.start();
+export fn fst_print_string(
+    fst: ?*const FstMutable,
+    out_buf: ?[*]u8,
+    out_cap: usize,
+    out_len: ?*usize,
+) FstStatus {
+    return printTapeCommon(fst, out_buf, out_cap, out_len, false);
 }
 
-export fn fst_mutable_num_states(handle: Handle) callconv(.c) u32 {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = mutable_table.getConst(handle) orelse return 0;
-    return @intCast(h.numStates());
+export fn fst_print_output_string(
+    fst: ?*const FstMutable,
+    out_buf: ?[*]u8,
+    out_cap: usize,
+    out_len: ?*usize,
+) FstStatus {
+    return printTapeCommon(fst, out_buf, out_cap, out_len, true);
 }
 
-export fn fst_mutable_num_arcs(handle: Handle, state: u32) callconv(.c) u32 {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = mutable_table.getConst(handle) orelse return 0;
-    if (state >= h.numStates()) return 0;
-    return @intCast(h.numArcs(state));
+// ── Tests ──
+
+test "c-api: abi version and status strings" {
+    try std.testing.expectEqual(@as(u32, 2), fst_abi_version());
+    try std.testing.expectEqualStrings("FST_OK", std.mem.span(fst_status_str(.ok)));
+    try std.testing.expectEqualStrings("FST_ERR_BUFFER_TOO_SMALL", std.mem.span(fst_status_str(.err_buffer_too_small)));
+    try std.testing.expectEqualStrings("FST_ERR_UNSUPPORTED_VERSION", std.mem.span(fst_status_str(.err_unsupported_version)));
+    try std.testing.expectEqualStrings("FST_ERR_UNKNOWN", std.mem.span(fst_status_str(@enumFromInt(99))));
 }
 
-export fn fst_mutable_final_weight(handle: Handle, state: u32) callconv(.c) f64 {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = mutable_table.getConst(handle) orelse return std.math.inf(f64);
-    if (state >= h.numStates()) return std.math.inf(f64);
-    return h.finalWeight(state).value;
+test "c-api: mutable validation, NaN/-inf rejected, compile pair, erase output" {
+    const m: ?*FstMutable = fst_mutable_new();
+    try std.testing.expect(m != null);
+    defer fst_mutable_free(m);
+
+    var s0: u32 = 99;
+    var s1: u32 = 99;
+    try std.testing.expectEqual(FstStatus.ok, fst_mutable_add_state(m, &s0));
+    try std.testing.expectEqual(FstStatus.ok, fst_mutable_add_state(m, &s1));
+    try std.testing.expectEqual(FstStatus.ok, fst_mutable_set_start(m, s0));
+    try std.testing.expectEqual(FstStatus.err_invalid_state, fst_mutable_set_start(m, 99));
+    try std.testing.expectEqual(FstStatus.err_invalid_arg, fst_mutable_set_final(m, s1, std.math.nan(f64)));
+    try std.testing.expectEqual(FstStatus.err_invalid_arg, fst_mutable_set_final(m, s1, -std.math.inf(f64)));
+    try std.testing.expectEqual(FstStatus.ok, fst_mutable_set_final(m, s1, 0.0));
+    try std.testing.expectEqual(FstStatus.err_invalid_arg, fst_mutable_add_arc(m, s0, 'a' + 1, 'b' + 1, std.math.nan(f64), s1));
+    try std.testing.expectEqual(FstStatus.err_invalid_state, fst_mutable_add_arc(m, s0, 'a' + 1, 'b' + 1, 1.0, 42));
+    try std.testing.expectEqual(FstStatus.ok, fst_mutable_add_arc(m, s0, 'a' + 1, 'b' + 1, 1.5, s1));
+    try std.testing.expectEqual(@as(usize, 1), fst_mutable_total_arcs(m));
+
+    var frozen: ?*Fst = null;
+    try std.testing.expectEqual(FstStatus.ok, fst_freeze(m, &frozen));
+    defer fst_free(frozen);
+    try std.testing.expect(frozen != null);
+
+    var arc_buf: [2]FstArc = undefined;
+    var arc_len: usize = 0;
+    try std.testing.expectEqual(FstStatus.ok, fst_get_arcs(frozen, 0, &arc_buf, 2, &arc_len));
+    try std.testing.expectEqual(@as(usize, 1), arc_len);
+    try std.testing.expectEqual(@as(u32, 'b' + 1), arc_buf[0].olabel);
+
+    // compile_string_pair & erase_output
+    var pair: ?*FstMutable = null;
+    try std.testing.expectEqual(FstStatus.ok, fst_compile_string_pair("abc", 3, "xy", 2, &pair));
+    defer fst_mutable_free(pair);
+
+    var out_buf: [8]u8 = undefined;
+    var out_len: usize = 0;
+    try std.testing.expectEqual(FstStatus.ok, fst_print_output_string(pair, &out_buf, out_buf.len, &out_len));
+    try std.testing.expectEqualStrings("xy", out_buf[0..out_len]);
+
+    try std.testing.expectEqual(FstStatus.ok, fst_erase_output(pair));
+    try std.testing.expectEqual(FstStatus.ok, fst_print_output_string(pair, &out_buf, out_buf.len, &out_len));
+    try std.testing.expectEqual(@as(usize, 0), out_len);
 }
 
-export fn fst_mutable_get_arcs(handle: Handle, state: u32, buf: ?[*]CFstArc, buf_len: u32) callconv(.c) u32 {
-    api_mutex.lock();
-    defer api_mutex.unlock();
-    const h = mutable_table.getConst(handle) orelse return 0;
-    if (state >= h.numStates()) return 0;
-    const arcs = h.arcs(state);
-    const count = @min(@as(u32, @intCast(arcs.len)), buf_len);
-    if (buf) |b| {
-        for (0..count) |i| {
-            b[i] = .{
-                .ilabel = arcs[i].ilabel,
-                .olabel = arcs[i].olabel,
-                .weight = arcs[i].weight.value,
-                .nextstate = arcs[i].nextstate,
-            };
-        }
-    }
-    return count;
+test "c-api: self-aliasing union and concat succeed without UAF" {
+    var a: ?*FstMutable = null;
+    try std.testing.expectEqual(FstStatus.ok, fst_compile_string("x", 1, &a));
+    defer fst_mutable_free(a);
+
+    try std.testing.expectEqual(FstStatus.ok, fst_union(a, a));
+    try std.testing.expectEqual(FstStatus.ok, fst_concat(a, a));
+    try std.testing.expect(fst_mutable_num_states(a) > 2);
 }
 
-test "c-api: freed handle cannot access reused slot" {
-    const first = fst_mutable_new();
-    try std.testing.expect(first != invalid_handle);
-    fst_mutable_free(first);
+test "c-api: transduce empty input (NULL, 0), buffer-too-small contract, and scratch NULL vs reusable" {
+    var m: ?*FstMutable = null;
+    try std.testing.expectEqual(FstStatus.ok, fst_compile_string_pair(null, 0, "hello", 5, &m));
+    defer fst_mutable_free(m);
 
-    const second = fst_mutable_new();
-    defer fst_mutable_free(second);
-    try std.testing.expect(second != invalid_handle);
-    try std.testing.expect(first != second);
-    try std.testing.expectEqual(no_state, fst_mutable_add_state(first));
-    try std.testing.expectEqual(@as(u32, 0), fst_mutable_add_state(second));
+    var f: ?*Fst = null;
+    try std.testing.expectEqual(FstStatus.ok, fst_freeze(m, &f));
+    defer fst_free(f);
+
+    var req_len: usize = 0;
+    var small_buf = [3]u8{ 0xAA, 0xAA, 0xAA };
+    // NULL scratch path
+    try std.testing.expectEqual(
+        FstStatus.err_buffer_too_small,
+        fst_transduce(f, null, 0, &small_buf, small_buf.len, &req_len, null),
+    );
+    try std.testing.expectEqual(@as(usize, 5), req_len);
+    try std.testing.expectEqualSlices(u8, &.{ 0xAA, 0xAA, 0xAA }, &small_buf);
+
+    // Zero-cap size query
+    req_len = 0;
+    try std.testing.expectEqual(
+        FstStatus.err_buffer_too_small,
+        fst_transduce(f, null, 0, null, 0, &req_len, null),
+    );
+    try std.testing.expectEqual(@as(usize, 5), req_len);
+
+    // Exact buffer with reusable scratch
+    const scr = fst_scratch_new();
+    try std.testing.expect(scr != null);
+    defer fst_scratch_free(scr);
+
+    var ok_buf: [5]u8 = undefined;
+    try std.testing.expectEqual(
+        FstStatus.ok,
+        fst_transduce(f, null, 0, &ok_buf, ok_buf.len, &req_len, scr),
+    );
+    try std.testing.expectEqual(@as(usize, 5), req_len);
+    try std.testing.expectEqualStrings("hello", &ok_buf);
+}
+
+test "c-api: v1 bytes rejected, cycles return ERR_CYCLE / ERR_UNBOUNDED, save/load roundtrip" {
+    // Fake v1 header bytes (24 bytes): magic "FST!" LE + version=1
+    var v1_hdr: [24]u8 = @splat(0);
+    v1_hdr[0] = 'F';
+    v1_hdr[1] = 'S';
+    v1_hdr[2] = 'T';
+    v1_hdr[3] = '!';
+    v1_hdr[4] = 1; // version = 1
+    v1_hdr[5] = 0;
+    var out_f: ?*Fst = null;
+    try std.testing.expectEqual(FstStatus.err_unsupported_version, fst_from_bytes(&v1_hdr, v1_hdr.len, &out_f));
+    try std.testing.expect(out_f == null);
+
+    // Self-loop print_output_string -> FST_ERR_CYCLE
+    const loop_m = fst_mutable_new();
+    defer fst_mutable_free(loop_m);
+    var s0: u32 = 0;
+    try std.testing.expectEqual(FstStatus.ok, fst_mutable_add_state(loop_m, &s0));
+    try std.testing.expectEqual(FstStatus.ok, fst_mutable_set_start(loop_m, s0));
+    try std.testing.expectEqual(FstStatus.ok, fst_mutable_add_arc(loop_m, s0, 0, 0, 0.0, s0));
+    var out_buf: [8]u8 = undefined;
+    var out_len: usize = 0;
+    try std.testing.expectEqual(FstStatus.err_cycle, fst_print_output_string(loop_m, &out_buf, 8, &out_len));
+
+    // Negative epsilon cycle -> FST_ERR_UNBOUNDED on fst_transduce
+    const neg_m = fst_mutable_new();
+    defer fst_mutable_free(neg_m);
+    _ = fst_mutable_add_state(neg_m, &s0);
+    try std.testing.expectEqual(FstStatus.ok, fst_mutable_set_start(neg_m, s0));
+    try std.testing.expectEqual(FstStatus.ok, fst_mutable_set_final(neg_m, s0, 0.0));
+    try std.testing.expectEqual(FstStatus.ok, fst_mutable_add_arc(neg_m, s0, 0, 'x' + 1, -1.0, s0));
+    var neg_f: ?*Fst = null;
+    try std.testing.expectEqual(FstStatus.ok, fst_freeze(neg_m, &neg_f));
+    defer fst_free(neg_f);
+    try std.testing.expectEqual(FstStatus.err_unbounded, fst_transduce(neg_f, null, 0, &out_buf, 8, &out_len, null));
+
+    // Save + load roundtrip
+    var str_m: ?*FstMutable = null;
+    try std.testing.expectEqual(FstStatus.ok, fst_compile_string_pair("hi", 2, "yo", 2, &str_m));
+    defer fst_mutable_free(str_m);
+    var str_f: ?*Fst = null;
+    try std.testing.expectEqual(FstStatus.ok, fst_freeze(str_m, &str_f));
+    defer fst_free(str_f);
+
+    const path = "/tmp/libfst_v2_c_api_roundtrip.fst";
+    try std.testing.expectEqual(FstStatus.ok, fst_save(str_f, path));
+    defer std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch {};
+
+    var loaded: ?*Fst = null;
+    try std.testing.expectEqual(FstStatus.ok, fst_load(path, &loaded));
+    defer fst_free(loaded);
+
+    try std.testing.expectEqual(FstStatus.ok, fst_transduce(loaded, "hi", 2, &out_buf, 8, &out_len, null));
+    try std.testing.expectEqualStrings("yo", out_buf[0..out_len]);
 }

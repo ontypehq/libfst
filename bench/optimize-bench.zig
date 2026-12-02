@@ -23,6 +23,9 @@ const Scenario = enum {
     compose_frozen_lazy_shortest_path,
     compose_frozen_lazy_shortest_path_ambiguous,
     compose_frozen_lazy_shortest_path_epsilon_dense,
+    transduce_frozen,
+    transduce_frozen_ambiguous,
+    transduce_frozen_epsilon_dense,
     rm_epsilon_acceptor,
     shortest_path_acceptor,
 };
@@ -44,15 +47,28 @@ const Options = struct {
 };
 
 const Inputs = struct {
+    allocator: Allocator,
     acceptor: MutableFst,
     acceptor_branch: MutableFst,
     acceptor_repeat: MutableFst,
+    input_branch: []u8,
+    input_repeat: []u8,
     transducer: MutableFst,
     transducer_frozen: FrozenFst,
     transducer_eps_frozen: FrozenFst,
     transducer_ambig_frozen: FrozenFst,
+    transducer_frozen_idx: libfst.TransduceIndex(W),
+    transducer_eps_idx: libfst.TransduceIndex(W),
+    transducer_ambig_idx: libfst.TransduceIndex(W),
+    out_buf: []u8,
 
     fn deinit(self: *Inputs) void {
+        self.allocator.free(self.out_buf);
+        self.transducer_ambig_idx.deinit();
+        self.transducer_eps_idx.deinit();
+        self.transducer_frozen_idx.deinit();
+        self.allocator.free(self.input_repeat);
+        self.allocator.free(self.input_branch);
         self.acceptor.deinit();
         self.acceptor_branch.deinit();
         self.acceptor_repeat.deinit();
@@ -84,6 +100,9 @@ fn parseScenario(arg: []const u8) ?Scenario {
     if (std.mem.eql(u8, arg, "compose_frozen_lazy_shortest_path")) return .compose_frozen_lazy_shortest_path;
     if (std.mem.eql(u8, arg, "compose_frozen_lazy_shortest_path_ambiguous")) return .compose_frozen_lazy_shortest_path_ambiguous;
     if (std.mem.eql(u8, arg, "compose_frozen_lazy_shortest_path_epsilon_dense")) return .compose_frozen_lazy_shortest_path_epsilon_dense;
+    if (std.mem.eql(u8, arg, "transduce_frozen")) return .transduce_frozen;
+    if (std.mem.eql(u8, arg, "transduce_frozen_ambiguous")) return .transduce_frozen_ambiguous;
+    if (std.mem.eql(u8, arg, "transduce_frozen_epsilon_dense")) return .transduce_frozen_epsilon_dense;
     if (std.mem.eql(u8, arg, "rm_epsilon_acceptor")) return .rm_epsilon_acceptor;
     if (std.mem.eql(u8, arg, "shortest_path_acceptor")) return .shortest_path_acceptor;
     return null;
@@ -104,7 +123,7 @@ fn parseBool(arg: []const u8) ?bool {
 fn printUsage(out: *std.Io.Writer) !void {
     try out.writeAll(
         \\Usage: optimize-bench [options]
-        \\  --scenario <name>         clone_acceptor|optimize_acceptor|optimize_transducer|compose_acceptor|compose_frozen_transducer|compose_frozen_epsilon_dense|compose_frozen_ambiguous_chain|compose_frozen_shortest_path|compose_frozen_shortest_path_ambiguous|compose_frozen_shortest_path_epsilon_dense|compose_frozen_lazy_shortest_path|compose_frozen_lazy_shortest_path_ambiguous|compose_frozen_lazy_shortest_path_epsilon_dense|rm_epsilon_acceptor|shortest_path_acceptor
+        \\  --scenario <name>         clone_acceptor|optimize_acceptor|optimize_transducer|compose_acceptor|compose_frozen_transducer|compose_frozen_epsilon_dense|compose_frozen_ambiguous_chain|compose_frozen_shortest_path|compose_frozen_shortest_path_ambiguous|compose_frozen_shortest_path_epsilon_dense|compose_frozen_lazy_shortest_path|compose_frozen_lazy_shortest_path_ambiguous|compose_frozen_lazy_shortest_path_epsilon_dense|transduce_frozen|transduce_frozen_ambiguous|transduce_frozen_epsilon_dense|rm_epsilon_acceptor|shortest_path_acceptor
         \\  --len <n>                 graph length (default: 4096)
         \\  --transducer-len <n>      transducer length (default: len/4, min 1)
         \\  --branches <n>            branching factor for transducer (default: 3)
@@ -284,6 +303,17 @@ fn initInputs(allocator: Allocator, len: usize, transducer_len: usize, branches:
     var acceptor_repeat = try buildRepeatedLabelAcceptor(allocator, len, 1);
     errdefer acceptor_repeat.deinit();
 
+    const alpha = @max(@as(usize, 1), @min(branches, @as(usize, 255)));
+    const input_branch = try allocator.alloc(u8, len);
+    errdefer allocator.free(input_branch);
+    for (0..len) |i| {
+        input_branch[i] = @intCast(i % alpha);
+    }
+
+    const input_repeat = try allocator.alloc(u8, len);
+    errdefer allocator.free(input_repeat);
+    @memset(input_repeat, 0);
+
     var transducer = try buildBranchingTransducer(allocator, transducer_len, branches);
     errdefer transducer.deinit();
 
@@ -316,18 +346,40 @@ fn initInputs(allocator: Allocator, len: usize, transducer_len: usize, branches:
     var transducer_ambig_frozen = try FrozenFst.fromMutable(allocator, &ambig);
     errdefer transducer_ambig_frozen.deinit();
 
+    var transducer_frozen_idx = try libfst.TransduceIndex(W).build(allocator, &transducer_frozen);
+    errdefer transducer_frozen_idx.deinit();
+    var transducer_eps_idx = try libfst.TransduceIndex(W).build(allocator, &transducer_eps_frozen);
+    errdefer transducer_eps_idx.deinit();
+    var transducer_ambig_idx = try libfst.TransduceIndex(W).build(allocator, &transducer_ambig_frozen);
+    errdefer transducer_ambig_idx.deinit();
+
+    const out_buf = try allocator.alloc(u8, len * 2 + 64);
+    errdefer allocator.free(out_buf);
+
     return .{
+        .allocator = allocator,
         .acceptor = acceptor,
         .acceptor_branch = acceptor_branch,
         .acceptor_repeat = acceptor_repeat,
+        .input_branch = input_branch,
+        .input_repeat = input_repeat,
         .transducer = transducer,
         .transducer_frozen = transducer_frozen,
         .transducer_eps_frozen = transducer_eps_frozen,
         .transducer_ambig_frozen = transducer_ambig_frozen,
+        .transducer_frozen_idx = transducer_frozen_idx,
+        .transducer_eps_idx = transducer_eps_idx,
+        .transducer_ambig_idx = transducer_ambig_idx,
+        .out_buf = out_buf,
     };
 }
 
-fn runScenarioOnce(scenario: Scenario, allocator: Allocator, inputs: *const Inputs) !usize {
+fn runScenarioOnce(
+    scenario: Scenario,
+    allocator: Allocator,
+    inputs: *const Inputs,
+    scratch: *libfst.TransduceScratch(W),
+) !usize {
     switch (scenario) {
         .clone_acceptor => {
             var clone = try inputs.acceptor.clone(allocator);
@@ -367,38 +419,77 @@ fn runScenarioOnce(scenario: Scenario, allocator: Allocator, inputs: *const Inpu
         .compose_frozen_shortest_path => {
             var lattice = try libfst.ops.compose.compose(W, allocator, &inputs.acceptor_branch, &inputs.transducer_frozen);
             defer lattice.deinit();
-            var best = try libfst.ops.shortest_path.shortestPath(W, allocator, &lattice, 1);
+            var best = try libfst.ops.shortest_path.shortestPath(W, allocator, &lattice);
             defer best.deinit();
             return best.numStates();
         },
         .compose_frozen_shortest_path_ambiguous => {
             var lattice = try libfst.ops.compose.compose(W, allocator, &inputs.acceptor_repeat, &inputs.transducer_ambig_frozen);
             defer lattice.deinit();
-            var best = try libfst.ops.shortest_path.shortestPath(W, allocator, &lattice, 1);
+            var best = try libfst.ops.shortest_path.shortestPath(W, allocator, &lattice);
             defer best.deinit();
             return best.numStates();
         },
         .compose_frozen_shortest_path_epsilon_dense => {
             var lattice = try libfst.ops.compose.compose(W, allocator, &inputs.acceptor_repeat, &inputs.transducer_eps_frozen);
             defer lattice.deinit();
-            var best = try libfst.ops.shortest_path.shortestPath(W, allocator, &lattice, 1);
+            var best = try libfst.ops.shortest_path.shortestPath(W, allocator, &lattice);
             defer best.deinit();
             return best.numStates();
         },
         .compose_frozen_lazy_shortest_path => {
-            var best = try libfst.ops.compose_shortest_path.composeShortestPath(W, allocator, &inputs.acceptor_branch, &inputs.transducer_frozen, 1);
+            var best = try libfst.ops.compose_shortest_path.composeShortestPath(W, allocator, &inputs.acceptor_branch, &inputs.transducer_frozen);
             defer best.deinit();
             return best.numStates();
         },
         .compose_frozen_lazy_shortest_path_ambiguous => {
-            var best = try libfst.ops.compose_shortest_path.composeShortestPath(W, allocator, &inputs.acceptor_repeat, &inputs.transducer_ambig_frozen, 1);
+            var best = try libfst.ops.compose_shortest_path.composeShortestPath(W, allocator, &inputs.acceptor_repeat, &inputs.transducer_ambig_frozen);
             defer best.deinit();
             return best.numStates();
         },
         .compose_frozen_lazy_shortest_path_epsilon_dense => {
-            var best = try libfst.ops.compose_shortest_path.composeShortestPath(W, allocator, &inputs.acceptor_repeat, &inputs.transducer_eps_frozen, 1);
+            var best = try libfst.ops.compose_shortest_path.composeShortestPath(W, allocator, &inputs.acceptor_repeat, &inputs.transducer_eps_frozen);
             defer best.deinit();
             return best.numStates();
+        },
+        .transduce_frozen => {
+            var req: usize = 0;
+            const res = try libfst.transduce.transduceIntoBuffer(
+                W,
+                &inputs.transducer_frozen,
+                &inputs.transducer_frozen_idx,
+                inputs.input_branch,
+                inputs.out_buf,
+                &req,
+                scratch,
+            );
+            return res.len;
+        },
+        .transduce_frozen_ambiguous => {
+            var req: usize = 0;
+            const res = try libfst.transduce.transduceIntoBuffer(
+                W,
+                &inputs.transducer_ambig_frozen,
+                &inputs.transducer_ambig_idx,
+                inputs.input_repeat,
+                inputs.out_buf,
+                &req,
+                scratch,
+            );
+            return res.len;
+        },
+        .transduce_frozen_epsilon_dense => {
+            var req: usize = 0;
+            const res = try libfst.transduce.transduceIntoBuffer(
+                W,
+                &inputs.transducer_eps_frozen,
+                &inputs.transducer_eps_idx,
+                inputs.input_repeat,
+                inputs.out_buf,
+                &req,
+                scratch,
+            );
+            return res.len;
         },
         .rm_epsilon_acceptor => {
             var out = try libfst.ops.rm_epsilon.rmEpsilon(W, allocator, &inputs.acceptor);
@@ -406,7 +497,7 @@ fn runScenarioOnce(scenario: Scenario, allocator: Allocator, inputs: *const Inpu
             return out.numStates();
         },
         .shortest_path_acceptor => {
-            var out = try libfst.ops.shortest_path.shortestPath(W, allocator, &inputs.acceptor, 1);
+            var out = try libfst.ops.shortest_path.shortestPath(W, allocator, &inputs.acceptor);
             defer out.deinit();
             return out.numStates();
         },
@@ -420,14 +511,17 @@ fn benchmark(
     opts: Options,
     inputs: *const Inputs,
 ) !BenchStats {
+    var scratch = libfst.TransduceScratch(W).init(allocator);
+    defer scratch.deinit();
+
     for (0..opts.warmup) |_| {
-        _ = try runScenarioOnce(opts.scenario, allocator, inputs);
+        _ = try runScenarioOnce(opts.scenario, allocator, inputs, &scratch);
     }
 
     var stats = BenchStats{};
     for (0..opts.iterations) |iter| {
         const start = std.Io.Clock.now(.awake, io);
-        const states = try runScenarioOnce(opts.scenario, allocator, inputs);
+        const states = try runScenarioOnce(opts.scenario, allocator, inputs, &scratch);
         const ns: u64 = @intCast(start.untilNow(io, .awake).toNanoseconds());
 
         stats.total_ns += ns;
@@ -467,6 +561,9 @@ fn scenarioName(scenario: Scenario) []const u8 {
         .compose_frozen_lazy_shortest_path => "compose_frozen_lazy_shortest_path",
         .compose_frozen_lazy_shortest_path_ambiguous => "compose_frozen_lazy_shortest_path_ambiguous",
         .compose_frozen_lazy_shortest_path_epsilon_dense => "compose_frozen_lazy_shortest_path_epsilon_dense",
+        .transduce_frozen => "transduce_frozen",
+        .transduce_frozen_ambiguous => "transduce_frozen_ambiguous",
+        .transduce_frozen_epsilon_dense => "transduce_frozen_epsilon_dense",
         .rm_epsilon_acceptor => "rm_epsilon_acceptor",
         .shortest_path_acceptor => "shortest_path_acceptor",
     };

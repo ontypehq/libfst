@@ -10,6 +10,10 @@ on:
     tags:
       - 'v*'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -21,16 +25,16 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@v7
 
-      - name: Install Zig
-        run: brew install zig
+      - name: Install Zig (from mise.toml)
+        uses: jdx/mise-action@v5
 
       - name: Build package
         run: ./scripts/package-macos.sh dist
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v7
         with:
           name: libfst-macos
           path: dist/*

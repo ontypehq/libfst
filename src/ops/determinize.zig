@@ -8,19 +8,18 @@ const epsilon = arc_mod.epsilon;
 const no_state = arc_mod.no_state;
 const Allocator = std.mem.Allocator;
 
-/// Determinize a weighted FST using the weighted subset construction.
-/// Input FST should have no epsilon transitions (run rmEpsilon first).
-/// Each state in the output corresponds to a weighted subset of input states.
-/// This implementation only supports acceptors (`ilabel == olabel` on all arcs).
+pub const max_det_states: usize = 1_000_000;
+
+/// Determinize a weighted FST using weighted subset construction.
+/// Requires an epsilon-free acceptor (`ilabel == olabel` and `ilabel != 0` on all arcs).
 pub fn determinize(comptime W: type, allocator: Allocator, fst: *const mutable_fst_mod.MutableFst(W)) !mutable_fst_mod.MutableFst(W) {
     const A = arc_mod.Arc(W);
 
-    if (fst.start() == no_state) {
+    if (fst.start() == no_state or fst.numStates() == 0) {
         return mutable_fst_mod.MutableFst(W).init(allocator);
     }
-    if (!isAcceptor(W, fst)) return error.UnsupportedTransducerDeterminize;
+    try validateAcceptorNoEpsilon(W, fst);
 
-    // Arena for all temporaries — freed in bulk on return
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -28,25 +27,31 @@ pub fn determinize(comptime W: type, allocator: Allocator, fst: *const mutable_f
     var result = mutable_fst_mod.MutableFst(W).init(allocator);
     errdefer result.deinit();
 
-    // Store subsets as arrays of (state, residual_weight) pairs.
-    // Each subset is identified by its index in `subsets`.
-    var subset_states: std.ArrayList(std.ArrayList(SubsetElem(W))) = .empty;
+    const Candidate = struct {
+        ilabel: Label,
+        nextstate: StateId,
+        weight: W,
 
-    // Map canonical subset key -> subset index (= result state ID)
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            if (a.ilabel != b.ilabel) return a.ilabel < b.ilabel;
+            return a.nextstate < b.nextstate;
+        }
+    };
+
+    var subset_states: std.ArrayList([]const SubsetElem(W)) = .empty;
     var subset_map: std.StringHashMapUnmanaged(StateId) = .empty;
-
-    // Queue of subset indices to process
     var queue: std.ArrayList(StateId) = .empty;
 
-    // Temp buffers
-    var labels_buf: std.ArrayList(Label) = .empty;
+    var candidates: std.ArrayList(Candidate) = .empty;
     var next_buf: std.ArrayList(SubsetElem(W)) = .empty;
+    var key_buf: std.ArrayList(u8) = .empty;
 
-    // Initial subset: {(start, One)}
-    var init_subset: std.ArrayList(SubsetElem(W)) = .empty;
-    try init_subset.append(arena, .{ .state = fst.start(), .weight = W.one });
-    const init_key = try subsetKey(W, arena, init_subset.items);
-    try subset_states.append(arena, init_subset);
+    const init_slice = try arena.alloc(SubsetElem(W), 1);
+    init_slice[0] = .{ .state = fst.start(), .weight = W.one };
+    try buildSubsetKey(W, arena, &key_buf, init_slice);
+    const init_key = try arena.dupe(u8, key_buf.items);
+
+    try subset_states.append(arena, init_slice);
     const init_id = try result.addState();
     result.setStart(init_id);
     try subset_map.put(arena, init_key, init_id);
@@ -55,9 +60,8 @@ pub fn determinize(comptime W: type, allocator: Allocator, fst: *const mutable_f
     var qi: usize = 0;
     while (qi < queue.items.len) : (qi += 1) {
         const current_id = queue.items[qi];
-        const current_items = subset_states.items[current_id].items;
+        const current_items = subset_states.items[current_id];
 
-        // Compute final weight
         var final_w = W.zero;
         for (current_items) |elem| {
             const fw = fst.finalWeight(elem.state);
@@ -66,75 +70,74 @@ pub fn determinize(comptime W: type, allocator: Allocator, fst: *const mutable_f
             }
         }
         if (!final_w.isZero()) {
-            result.setFinal(current_id, final_w);
+            result.setFinal(current_id, final_w.canonicalize());
         }
 
-        // Collect unique non-epsilon labels
-        labels_buf.clearRetainingCapacity();
+        // Single-pass candidate collection, sorted by (ilabel, nextstate)
+        candidates.clearRetainingCapacity();
         for (current_items) |elem| {
             for (fst.arcs(elem.state)) |a| {
-                if (a.ilabel != epsilon) {
-                    var found = false;
-                    for (labels_buf.items) |l| {
-                        if (l == a.ilabel) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) try labels_buf.append(arena, a.ilabel);
-                }
+                if (a.weight.isZero()) continue;
+                try candidates.append(arena, .{
+                    .ilabel = a.ilabel,
+                    .nextstate = a.nextstate,
+                    .weight = (try W.timesChecked(elem.weight, a.weight)).canonicalize(),
+                });
             }
         }
+        if (candidates.items.len == 0) continue;
 
-        // For each label, compute the next subset
-        for (labels_buf.items) |label| {
+        std.mem.sort(Candidate, candidates.items, {}, Candidate.lessThan);
+
+        var ci: usize = 0;
+        while (ci < candidates.items.len) {
+            const label = candidates.items[ci].ilabel;
             next_buf.clearRetainingCapacity();
 
-            for (current_items) |elem| {
-                for (fst.arcs(elem.state)) |a| {
-                    if (a.ilabel == label) {
-                        const new_w = W.times(elem.weight, a.weight);
-                        var merged = false;
-                        for (next_buf.items) |*ns| {
-                            if (ns.state == a.nextstate) {
-                                ns.weight = W.plus(ns.weight, new_w);
-                                merged = true;
-                                break;
-                            }
-                        }
-                        if (!merged) {
-                            try next_buf.append(arena, .{ .state = a.nextstate, .weight = new_w });
-                        }
-                    }
+            while (ci < candidates.items.len and candidates.items[ci].ilabel == label) {
+                const ns = candidates.items[ci].nextstate;
+                var merged_w = candidates.items[ci].weight;
+                ci += 1;
+                while (ci < candidates.items.len and
+                    candidates.items[ci].ilabel == label and
+                    candidates.items[ci].nextstate == ns)
+                {
+                    merged_w = W.plus(merged_w, candidates.items[ci].weight);
+                    ci += 1;
+                }
+                if (!merged_w.isZero()) {
+                    try next_buf.append(arena, .{ .state = ns, .weight = merged_w.canonicalize() });
                 }
             }
 
             if (next_buf.items.len == 0) continue;
 
-            // Factor out common weight (min for tropical)
+            // Factor out common weight (min for tropical, log-add for log)
             var common = next_buf.items[0].weight;
-            for (next_buf.items[1..]) |elem| common = W.plus(common, elem.weight);
-            for (next_buf.items) |*elem| elem.weight = W.init(elem.weight.value - common.value);
+            for (next_buf.items[1..]) |elem| {
+                common = W.plus(common, elem.weight);
+            }
+            common = common.canonicalize();
+            for (next_buf.items) |*elem| {
+                elem.weight = W.init(elem.weight.value - common.value).canonicalize();
+            }
 
-            // Sort for canonical form
-            std.mem.sort(SubsetElem(W), next_buf.items, {}, SubsetElem(W).lessThan);
+            // `next_buf` is already sorted by `state` ascending from `Candidate.lessThan`.
+            try buildSubsetKey(W, arena, &key_buf, next_buf.items);
 
-            const next_key = try subsetKey(W, arena, next_buf.items);
-
-            const next_state = if (subset_map.get(next_key)) |existing| blk: {
-                break :blk existing;
-            } else blk: {
-                // Store a copy of the subset
-                var next_copy: std.ArrayList(SubsetElem(W)) = .empty;
-                try next_copy.appendSlice(arena, next_buf.items);
+            const next_state = if (subset_map.get(key_buf.items)) |existing|
+                existing
+            else blk: {
+                if (result.numStates() >= max_det_states) return error.DeterminizeLimitExceeded;
+                const next_copy = try arena.dupe(SubsetElem(W), next_buf.items);
+                const key_copy = try arena.dupe(u8, key_buf.items);
                 try subset_states.append(arena, next_copy);
                 const ns = try result.addState();
-                try subset_map.put(arena, next_key, ns);
+                try subset_map.put(arena, key_copy, ns);
                 try queue.append(arena, ns);
                 break :blk ns;
             };
 
-            // Acceptor-only determinization keeps labels on both tapes aligned.
             try result.addArc(current_id, A.init(label, label, common, next_state));
         }
     }
@@ -142,38 +145,35 @@ pub fn determinize(comptime W: type, allocator: Allocator, fst: *const mutable_f
     return result;
 }
 
-fn isAcceptor(comptime W: type, fst: *const mutable_fst_mod.MutableFst(W)) bool {
+fn validateAcceptorNoEpsilon(comptime W: type, fst: *const mutable_fst_mod.MutableFst(W)) !void {
     for (0..fst.numStates()) |i| {
         const s: StateId = @intCast(i);
+        const fw = fst.finalWeight(s);
+        if (!fw.isValid()) return error.InvalidFormat;
         for (fst.arcs(s)) |a| {
-            if (a.ilabel != a.olabel) return false;
+            if (!a.weight.isValid()) return error.InvalidFormat;
+            if (a.ilabel != a.olabel) return error.UnsupportedTransducerDeterminize;
+            if (a.ilabel == epsilon) return error.EpsilonNotAllowed;
         }
     }
-    return true;
 }
 
 fn SubsetElem(comptime W: type) type {
     return struct {
         state: StateId,
         weight: W,
-
-        fn lessThan(_: void, a: @This(), b: @This()) bool {
-            return a.state < b.state;
-        }
     };
 }
 
-fn subsetKey(comptime W: type, allocator: Allocator, subset: []const SubsetElem(W)) ![]u8 {
-    // Encode as: state_id (4 bytes LE) + weight bits (8 bytes LE) per element
+fn buildSubsetKey(comptime W: type, allocator: Allocator, key_buf: *std.ArrayList(u8), subset: []const SubsetElem(W)) !void {
     const elem_size = 4 + 8;
-    const buf = try allocator.alloc(u8, subset.len * elem_size);
-    for (subset, 0..) |elem, i| {
-        const off = i * elem_size;
-        std.mem.writeInt(u32, buf[off..][0..4], elem.state, .little);
-        const wbits: u64 = @bitCast(elem.weight.value);
-        std.mem.writeInt(u64, buf[off + 4 ..][0..8], wbits, .little);
+    key_buf.clearRetainingCapacity();
+    try key_buf.ensureUnusedCapacity(allocator, subset.len * elem_size);
+    for (subset) |elem| {
+        const wbits: u64 = @bitCast(elem.weight.canonicalize().value);
+        key_buf.appendSliceAssumeCapacity(std.mem.asBytes(&std.mem.nativeToLittle(u32, elem.state)));
+        key_buf.appendSliceAssumeCapacity(std.mem.asBytes(&std.mem.nativeToLittle(u64, wbits)));
     }
-    return buf;
 }
 
 // ── Tests ──
@@ -189,7 +189,6 @@ test "determinize: already deterministic" {
     var result = try determinize(W, allocator, &fst);
     defer result.deinit();
 
-    // Linear chain is already deterministic, state count should match
     try std.testing.expectEqual(fst.numStates(), result.numStates());
     try std.testing.expectEqual(fst.totalArcs(), result.totalArcs());
 }
@@ -199,9 +198,6 @@ test "determinize: simple nondeterministic" {
     const A = arc_mod.Arc(W);
     const allocator = std.testing.allocator;
 
-    // NFA: state 0 has two arcs with same label 'a' going to different states
-    // 0 --a/1.0--> 1(final)
-    // 0 --a/2.0--> 2(final)
     var fst = mutable_fst_mod.MutableFst(W).init(allocator);
     defer fst.deinit();
 
@@ -217,17 +213,9 @@ test "determinize: simple nondeterministic" {
     var result = try determinize(W, allocator, &fst);
     defer result.deinit();
 
-    // Result should be deterministic: at most one arc per label from each state
     const start_arcs = result.arcs(result.start());
-    var label_count: usize = 0;
-    for (start_arcs) |a| {
-        if (a.ilabel == 'a' + 1) label_count += 1;
-    }
-    try std.testing.expectEqual(1, label_count);
-
-    // The best weight to a final state should be min(1.0, 2.0) = 1.0
-    const a = start_arcs[0];
-    try std.testing.expectApproxEqAbs(@as(f64, 1.0), a.weight.value, 0.001);
+    try std.testing.expectEqual(@as(usize, 1), start_arcs.len);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), start_arcs[0].weight.value, 0.001);
 }
 
 test "determinize: idempotent" {
@@ -257,18 +245,26 @@ test "determinize: idempotent" {
     try std.testing.expectEqual(det1.totalArcs(), det2.totalArcs());
 }
 
-test "determinize: rejects transducer input" {
+test "determinize: rejects transducer and epsilon inputs" {
     const W = @import("../weight.zig").TropicalWeight;
     const A = arc_mod.Arc(W);
     const allocator = std.testing.allocator;
 
-    var fst = mutable_fst_mod.MutableFst(W).init(allocator);
-    defer fst.deinit();
-    _ = try fst.addState();
-    _ = try fst.addState();
-    fst.setStart(0);
-    fst.setFinal(1, W.one);
-    try fst.addArc(0, A.init('a' + 1, 'b' + 1, W.one, 1));
+    var trans = mutable_fst_mod.MutableFst(W).init(allocator);
+    defer trans.deinit();
+    _ = try trans.addState();
+    _ = try trans.addState();
+    trans.setStart(0);
+    trans.setFinal(1, W.one);
+    try trans.addArc(0, A.init('a' + 1, 'b' + 1, W.one, 1));
+    try std.testing.expectError(error.UnsupportedTransducerDeterminize, determinize(W, allocator, &trans));
 
-    try std.testing.expectError(error.UnsupportedTransducerDeterminize, determinize(W, allocator, &fst));
+    var eps_fst = mutable_fst_mod.MutableFst(W).init(allocator);
+    defer eps_fst.deinit();
+    _ = try eps_fst.addState();
+    _ = try eps_fst.addState();
+    eps_fst.setStart(0);
+    eps_fst.setFinal(1, W.one);
+    try eps_fst.addArc(0, A.initEpsilon(W.one, 1));
+    try std.testing.expectError(error.EpsilonNotAllowed, determinize(W, allocator, &eps_fst));
 }

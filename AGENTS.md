@@ -19,35 +19,32 @@ Finite State Transducer library in Zig, inspired by
 
 ```bash
 zig build              # build static library, C header, tools, benchmark
-zig build test         # unit tests
+zig build test         # unit tests + C ABI v2 tests
 zig build prop         # property tests
 zig build fuzz         # fuzz harness
 zig build diff         # differential tests vs corpus
-zig build att2lfst     # build converter at zig-out/bin/att2lfst
+zig build att2lfst     # build converter/verifier at zig-out/bin/att2lfst
 zig build bench        # run benchmark
 ```
-
-Known gap: `zig build diff` includes a shortest-path corpus that expects `n=2`,
-while `src/ops/shortest-path.zig` intentionally supports only `n == 1`.
-Do not paper over this by pretending n-best exists; either implement real
-n-shortest paths or regenerate/retire that corpus case.
 
 ## Project Map
 
 ```text
 src/
-  weight.zig          # TropicalWeight, LogWeight
-  arc.zig             # Arc(W), Label, StateId
-  sym.zig             # SymbolTable
-  mutable-fst.zig     # build-time mutable graph
-  fst.zig             # frozen contiguous graph
-  string.zig          # compileString / printString
-  char-class.zig      # byte and UTF-8 character classes
-  c-api.zig           # stable C ABI handle table
-  lib.zig             # module root
+  weight.zig            # TropicalWeight, LogWeight (strict +inf zero, isValid/timesChecked)
+  arc.zig               # Arc(W), Label, StateId
+  sym.zig               # SymbolTable
+  mutable-fst.zig       # build-time mutable graph
+  fst.zig               # frozen Binary v2 SoA CSR graph
+  transduce-index.zig   # load-time epsilon-SCC, lookahead masks, hub 256-LUT index
+  transduce.zig         # Layered Viterbi DP byte transduction + TransduceScratch
+  string.zig            # compileString / compileStringTransducer / printString / printOutputString
+  char-class.zig        # byte and UTF-8 character classes
+  c-api.zig             # C ABI v2 (opaque pointers, FstStatus, fst_transduce, fst_abi_version=2)
+  lib.zig               # pure Zig module root
   io/
-    text.zig          # OpenFst AT&T text format
-    binary.zig        # native binary snapshot
+    text.zig            # OpenFst AT&T text format
+    binary.zig          # Binary v2 atomic writeBinary & aligned readBinary (no mmap)
   ops/
     compose.zig
     compose-shortest-path.zig
@@ -67,9 +64,9 @@ src/
     rewrite.zig
     optimize.zig
   tools/
-    att2lfst.zig
+    att2lfst.zig        # --input/--output converter and --verify validator
 include/
-  fst.h
+  fst.h                 # FST_ABI_VERSION 2 header
 tests/
   prop/
   fuzz/
@@ -81,22 +78,28 @@ tests/
 
 - Keep the core algorithms pure with explicit allocator/data inputs. File I/O,
   process spawning, environment reads, and clocks belong at the edge.
-- Validate external data at the boundary, then convert into `MutableFst` or
-  `Fst` before running algorithms.
+- Validate external data at the boundary (payload, semiring weights, bounds)
+  before running algorithms.
 - Prefer small transformation functions over long flows that mix parsing,
   mutation, and algorithmic decisions.
 - Make expected failures explicit in return errors. Do not silently coerce an
-  unsupported operation into a partial result.
+  unsupported operation (e.g., epsilon inputs to `determinize`, invalid
+  weights, cycles in `printString`) into a partial result.
 
 ## Memory & Thread Safety
 
 - Operations use an arena for temporaries and return results allocated by the
   caller's allocator.
-- `MutableFst` is single-owner mutable state.
-- `Fst` is immutable, contiguous, and safe for concurrent reads.
-- C consumers receive `u32` handles, never raw pointers.
-- The C API handle table uses generation and pin counts to avoid use-after-free
-  while allowing heavy algorithms to run outside the global table lock.
+- `MutableFst` / `FstMutable*` is single-writer. Self-aliasing (`a == b`) in
+  `union` / `concat` is safe.
+- `Fst` / `const Fst*` is immutable Binary v2 SoA CSR paired with load-time
+  `TransduceIndex`, fully reentrant and lock-free for concurrent reads and
+  `fst_transduce`.
+- `FstScratch*` is caller-owned DP scratch (not thread-safe across threads).
+  Passing `NULL` to `fst_transduce` uses a temporary per-call workspace freed
+  before return (no thread-local cache).
+- Binary I/O uses `createFileAtomic` + `replace` on write and aligned owned
+  reads on load (no `mmap`).
 
 ## Conventions
 

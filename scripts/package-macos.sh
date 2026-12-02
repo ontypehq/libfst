@@ -48,10 +48,16 @@ validate_link() {
   local temp_dir
   temp_dir="$(mktemp -d)"
   cat > "$temp_dir/main.c" <<'C'
-extern unsigned int fst_load(const char* path);
-int main(void) { return (int)fst_load(0); }
+#include "fst.h"
+_Static_assert(FST_ABI_VERSION == 2, "ABI mismatch");
+int main(void) {
+  Fst* fst = 0;
+  uint32_t ver = fst_abi_version();
+  FstStatus st = fst_load(0, &fst);
+  return (ver == FST_ABI_VERSION && st == FST_ERR_INVALID_ARG) ? 0 : 1;
+}
 C
-  xcrun --sdk macosx clang -arch "$([[ "$arch" == "arm64" ]] && echo arm64 || echo x86_64)" "$temp_dir/main.c" "$archive" -o "$temp_dir/test_linked"
+  xcrun --sdk macosx clang -arch "$([[ "$arch" == "arm64" ]] && echo arm64 || echo x86_64)" -I"$include_dir" "$temp_dir/main.c" "$archive" -o "$temp_dir/test_linked"
   rm -rf "$temp_dir"
 }
 

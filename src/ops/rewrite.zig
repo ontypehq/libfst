@@ -33,14 +33,14 @@ const IDENTITY_PENALTY: f64 = 1.0;
 /// The rule is a nondeterministic transducer. At each input position,
 /// it nondeterministically tries the context-tau replacement (weight 0)
 /// or single-symbol identity (weight IDENTITY_PENALTY). After composing
-/// with an input string, shortestPath(1) selects the path that maximizes
+/// with an input string, shortestPath selects the path that maximizes
 /// tau applications — achieving obligatory semantics.
 ///
 /// Usage:
 ///   var rule = try cdrewrite(W, alloc, &tau, &lambda, &rho, &sigma_star);
 ///   var composed = try compose(W, alloc, &input_fst, &rule);
 ///   project(W, &composed, .output);
-///   var best = try shortestPath(W, alloc, &composed, 1);
+///   var best = try shortestPath(W, alloc, &composed);
 ///   var text = try printString(W, alloc, &best);
 ///
 /// Handles multi-character tau, branching lambda/rho, and all FST shapes.
@@ -209,10 +209,14 @@ fn applyRule(
 
     project_mod.project(W, &composed, .output);
 
-    var sp = try sp_mod.shortestPath(W, allocator, &composed, 1);
+    var sp = try sp_mod.shortestPath(W, allocator, &composed);
     defer sp.deinit();
 
-    return (try string.printString(W, allocator, &sp)) orelse return error.NoAcceptingPath;
+    if (sp.start() == no_state) return error.NoAcceptingPath;
+    return string.printString(W, allocator, &sp) catch |err| switch (err) {
+        error.NotLinearPath => return error.NoAcceptingPath,
+        else => return err,
+    };
 }
 
 // ── Tests ──

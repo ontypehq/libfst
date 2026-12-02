@@ -3,11 +3,12 @@ pub const arc = @import("arc.zig");
 pub const sym = @import("sym.zig");
 pub const mutable_fst = @import("mutable-fst.zig");
 pub const fst = @import("fst.zig");
+pub const transduce_index = @import("transduce-index.zig");
+pub const transduce = @import("transduce.zig");
 pub const string = @import("string.zig");
 pub const char_class = @import("char-class.zig");
 pub const io_text = @import("io/text.zig");
 pub const io_binary = @import("io/binary.zig");
-pub const c_api = @import("c-api.zig");
 
 // Operations
 pub const ops = struct {
@@ -44,6 +45,8 @@ pub const MutableFst = mutable_fst.MutableFst;
 pub const StdMutableFst = mutable_fst.StdMutableFst;
 pub const Fst = fst.Fst;
 pub const StdFst = fst.StdFst;
+pub const TransduceIndex = transduce_index.TransduceIndex;
+pub const TransduceScratch = transduce.TransduceScratch;
 pub const SymbolTable = sym.SymbolTable;
 
 test {
@@ -52,11 +55,12 @@ test {
     _ = sym;
     _ = mutable_fst;
     _ = fst;
+    _ = transduce_index;
+    _ = transduce;
     _ = string;
     _ = char_class;
     _ = io_text;
     _ = io_binary;
-    _ = c_api;
     _ = ops.union_;
     _ = ops.concat;
     _ = ops.closure;
